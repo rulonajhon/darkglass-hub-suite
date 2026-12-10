@@ -51,6 +51,11 @@
  *     listed instead of inserted (mayBeExcelChanged). Plain numbers Excel
  *     leaves alone — Midea 400…, Samsung 418… — are added as usual.
  *
+ * Multi-line notes that broke their row (lib/ticketFileRows.ts): rows are put
+ * back together when the file allows it; otherwise the note's leftover lines
+ * are listed instead of becoming tickets, and the ticket they were cut from
+ * is listed too and left alone (its cells may be under the wrong headers).
+ *
  * ER history backfill (2026-10-27):
  *   - Preview (`dryRun`): runs every check and match below and returns the
  *     same summary, but writes nothing — the modal shows it before Import.
@@ -74,7 +79,7 @@ import { selectAllPages } from "./selectAllPages";
 import { invalidateCompanyTicketsCache } from "./tickets";
 import { invalidateErBackfillIds } from "./erBackfill";
 import { aliasTechName } from "@/lib/techNameMatch";
-import { parseCsv } from "@/lib/csvParse";
+import { flagBrokenRows, parseTicketCsv, type BrokenRow } from "@/lib/ticketFileRows";
 import { isGridTicketHeader, normalizeTicketExportRow } from "@/lib/ticketExportFormat";
 
 export type ImportRow = Record<string, string>;
@@ -109,6 +114,10 @@ export interface ImportSummary {
   restoredZeros: { fileNo: string; ticketNo: string }[];
   /** New numbers not added because Excel may have changed them. */
   skippedExcelNumbers: string[];
+  /** Rows that are leftover note text, not tickets (spreadsheet line and its text). */
+  noteRows: { line: number; text: string }[];
+  /** Tickets whose row was cut off in the file — not added or updated. */
+  cutOffRows: string[];
   failed: { ticketNo: string; error: string }[];
   /** New tickets attached to a customer already in AHS (same phone + address). */
   customersMatched: number;
@@ -120,6 +129,9 @@ export interface ImportSummary {
 
 /** Reserved row key: this row's TicketNo cell was stored as a number in the .xlsx. */
 const TICKET_NO_WAS_NUMBER = "__ticketNoWasNumber";
+/** Reserved row key: the row is broken in the file (BrokenRow), with its text in BROKEN_ROW_TEXT. */
+const BROKEN_ROW = "__brokenRow";
+const BROKEN_ROW_TEXT = "__brokenRowText";
 
 /** What Excel turns a real ticket number into: "3890096E1" → "38900960", "061747484133" → "61747484133". null when Excel leaves it alone. */
 export function excelChangedTicketNo(no: string): string | null {
@@ -187,8 +199,9 @@ function cellText(v: unknown): string {
 export async function readImportFile(file: File): Promise<ImportRow[]> {
   let table: string[][];
   let ticketNoWasNumber: boolean[] = [];
-  if (/\.csv$/i.test(file.name) || file.type === "text/csv") {
-    table = parseCsv((await file.text()).replace(/^\uFEFF/, ""));
+  const isCsv = /\.csv$/i.test(file.name) || file.type === "text/csv";
+  if (isCsv) {
+    table = parseTicketCsv((await file.text()).replace(/^\uFEFF/, ""));
   } else {
     const wb = XLSX.read(await file.arrayBuffer(), { type: "array", cellDates: true });
     const ws = wb.Sheets[wb.SheetNames[0]];
@@ -203,8 +216,26 @@ export async function readImportFile(file: File): Promise<ImportRow[]> {
   }
   if (table.length === 0) return [];
   const header = table[0].map((h) => h.trim().replace(/^﻿/, ""));
-  return table.slice(1).map((r, i) => {
-    const row: ImportRow = Object.fromEntries(header.map((h, j) => [h, (r[j] ?? "").trim()]));
+  const rows = table.slice(1).map((r) => Object.fromEntries(header.map((h, j) => [h, (r[j] ?? "").trim()])) as ImportRow);
+  const grid = isGridTicketHeader(header);
+  const value = (row: ImportRow, gridCol: string, col: string) => {
+    const v = row[grid ? gridCol : col] ?? "";
+    return JUNK_VALUE.test(v) ? "" : v;
+  };
+  const broken = flagBrokenRows(
+    rows.map((row, i) => ({
+      // Cells past the headers only mean a broken row in a CSV (in a workbook they can be somebody's side notes).
+      cells: isCsv ? table[i + 1] : table[i + 1].slice(0, header.length),
+      ticketNo: value(row, "Ticket No", "TicketNo"),
+      customer: value(row, "Cx Name", "CxUserName"),
+      status: value(row, "Status", "StatusDesc"),
+    })),
+    header.length
+  );
+  return rows.map((row, i) => {
+    const kind: BrokenRow | null = broken[i];
+    // Not read any further: its cells may be under the wrong headers (a date that isn't one would stop the whole file).
+    if (kind) return { ...row, [BROKEN_ROW]: kind, [BROKEN_ROW_TEXT]: value(row, "Ticket No", "TicketNo") };
     if (ticketNoWasNumber[i + 1]) row[TICKET_NO_WAS_NUMBER] = "1";
     return normalizeTicketExportRow(row);
   });
@@ -214,7 +245,8 @@ export async function readImportFile(file: File): Promise<ImportRow[]> {
 export function looksLikeTicketExport(rows: ImportRow[]): boolean {
   if (rows.length === 0) return false;
   const cols = Object.keys(rows[0]);
-  return ["TicketNo", "StatusDesc", "CxUserName"].every((c) => cols.includes(c));
+  // A first row that's broken in the file still has the display-grid headers.
+  return ["TicketNo", "StatusDesc", "CxUserName"].every((c) => cols.includes(c)) || isGridTicketHeader(cols);
 }
 
 /**
@@ -544,6 +576,8 @@ export async function importTickets(
     matchedExcelNumbers: [],
     restoredZeros: [],
     skippedExcelNumbers: [],
+    noteRows: [],
+    cutOffRows: [],
     failed: [],
     customersMatched: 0,
     customersCreated: 0,
@@ -555,6 +589,14 @@ export async function importTickets(
   const seen = new Set<string>();
   const toInsert: ReturnType<typeof toRecords>[] = [];
   rows.forEach((r, i) => {
+    if (r[BROKEN_ROW] === "note") {
+      summary.noteRows.push({ line: i + 2, text: r[BROKEN_ROW_TEXT] });
+      return;
+    }
+    if (r[BROKEN_ROW] === "cut") {
+      summary.cutOffRows.push(r[BROKEN_ROW_TEXT]);
+      return;
+    }
     const rec = toRecords(r);
     const no = rec.ticket.ticket_no;
     if (!no) {

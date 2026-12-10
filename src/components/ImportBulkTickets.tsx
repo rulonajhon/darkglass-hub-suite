@@ -233,7 +233,8 @@ function ImportBulkTicketsModal({ onClose }: { onClose: () => void }) {
 }
 
 function SummaryView({ summary, fileName, preview }: { summary: ImportSummary; fileName: string; preview: boolean }) {
-  const skippedCount = summary.skippedExisting.length + summary.skippedDuplicate.length + summary.skippedMissing.length + summary.skippedExcelNumbers.length;
+  const skippedCount =
+    summary.skippedExisting.length + summary.skippedDuplicate.length + summary.skippedMissing.length + summary.skippedExcelNumbers.length + summary.noteRows.length + summary.cutOffRows.length;
   const would = (done: string, todo: string) => (preview ? todo : done);
   return (
     <div className="mt-4 space-y-4">
@@ -262,7 +263,18 @@ function SummaryView({ summary, fileName, preview }: { summary: ImportSummary; f
         </div>
       )}
 
+      {summary.noteRows.length + summary.cutOffRows.length > 0 && (
+        <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-600 dark:text-amber-300">
+          Some notes in this file were split over several rows.
+          {summary.noteRows.length > 0 && ` ${summary.noteRows.length} row${summary.noteRows.length === 1 ? " is" : "s are"} leftover note text, not ${summary.noteRows.length === 1 ? "a ticket" : "tickets"}, so ${summary.noteRows.length === 1 ? "it" : "they"} ${would(summary.noteRows.length === 1 ? "was" : "were", "will be")} skipped.`}
+          {summary.cutOffRows.length > 0 &&
+            ` ${summary.cutOffRows.length} ticket${summary.cutOffRows.length === 1 ? " lost" : "s lost"} part of ${summary.cutOffRows.length === 1 ? "its" : "their"} row and ${would(summary.cutOffRows.length === 1 ? "wasn't" : "weren't", "won't be")} added or updated — download a fresh copy of the file and import it as downloaded to get ${summary.cutOffRows.length === 1 ? "it" : "them"}.`}
+        </div>
+      )}
+
       <div className="space-y-2 text-sm">
+        <Detail title={would("Not imported — part of the row is missing in the file", "Won't be imported — part of the row is missing in the file")} items={summary.cutOffRows} danger />
+        <Detail title="Not tickets — leftover note text (spreadsheet rows)" items={summary.noteRows.map((n) => `Row ${n.line} — ${n.text}`)} />
         <Detail title={would("Not added — number may have been changed by Excel", "Won't be added — number may have been changed by Excel")} items={summary.skippedExcelNumbers} danger />
         <Detail title="Square Trade numbers with their zeros put back" items={summary.restoredZeros.map((m) => `${m.fileNo} → ${m.ticketNo}`)} />
         <Detail title="Matched to the real ticket (Excel had changed the number)" items={summary.matchedExcelNumbers.map((m) => `${m.fileNo} → ${m.ticketNo}`)} />

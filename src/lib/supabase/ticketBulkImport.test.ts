@@ -25,7 +25,7 @@ vi.mock("./selectAllPages", () => ({ selectAllPages: async () => ({ data: [], er
 vi.mock("./tickets", () => ({ invalidateCompanyTicketsCache: () => {} }));
 vi.mock("./erBackfill", () => ({ invalidateErBackfillIds: () => {} }));
 
-import { importTickets, mayBeExcelChanged, readImportFile, squareTradeTicketNo } from "./ticketBulkImport";
+import { importTickets, looksLikeTicketExport, mayBeExcelChanged, readImportFile, squareTradeTicketNo } from "./ticketBulkImport";
 
 type Row = [no: string | number, source: string];
 const HEAD = ["TicketNo", "StatusDesc", "CxUserName", "CxZipCode", "MfgName"];
@@ -150,5 +150,59 @@ describe("mayBeExcelChanged", () => {
     expect(mayBeExcelChanged("38900960", "", true)).toBe(true);
     expect(mayBeExcelChanged("150493", "", true)).toBe(false);
     expect(mayBeExcelChanged("SA-6237700", "GE", true)).toBe(false);
+  });
+});
+
+describe("notes that were split over several rows", () => {
+  const HEADERS = ["Ticket No", "Src/Brand", "Cx Name", "Internal Note", "Technician", "Schedule", "Status", "Created"];
+  const whole = (no: string) => [no, "Samsung", "Ann Lee", "called", "Tech", "12/09/2026", "CL-Completed", "12/01/2026"];
+  /** The 12/10 file: one ticket's note cut at its line breaks, the rest of its row under the wrong headers. */
+  const SPLIT = [
+    HEADERS,
+    whole("4187522999"),
+    ["400547278", "Call in", "Cy Poe", "KIAN 12/09 called", "", "", "", ""],
+    ["KIAN 12/07 Under review", "", "", "", "", "", "", ""],
+    ["KIAN 12/04 Under review", "", "", "", "", "", "", ""],
+    ['KIAN 12/02 PA SUB."', "Tech B", "02/30/2026", "Paid", "", "02/30/2026", "Not Diagnosed", ""],
+    whole("4187524131"),
+  ];
+  const quoted = (t: string[][]) => t.map((r) => r.map((c) => `"${c.replace(/"/g, '""')}"`).join(",")).join("\r\n");
+  const files = (): [string, File][] => [
+    ["xlsx", new File([XLSX.write({ SheetNames: ["S"], Sheets: { S: XLSX.utils.aoa_to_sheet(SPLIT) } }, { type: "array", bookType: "xlsx" })], "t.xlsx")],
+    ["csv", new File([quoted(SPLIT)], "t.csv", { type: "text/csv" })],
+  ];
+
+  it("aren't imported as tickets", async () => {
+    for (const [kind, file] of files()) {
+      const s = await preview(file);
+      expect(s.added, kind).toEqual(["4187522999", "4187524131"]);
+      expect(s.cutOffRows, kind).toEqual(["400547278"]);
+      expect(s.noteRows, kind).toEqual([
+        { line: 4, text: "KIAN 12/07 Under review" },
+        { line: 5, text: "KIAN 12/04 Under review" },
+        { line: 6, text: 'KIAN 12/02 PA SUB."' },
+      ]);
+    }
+  });
+
+  it("leave a ticket already in AHS as it is", async () => {
+    db.existing = ["400547278"];
+    for (const [, file] of files()) expect(onExisting(await preview(file))).toEqual([]);
+  });
+
+  it("are read whole when the file still shows where each row ends", async () => {
+    const note = 'needs the 12" pan\nKIAN 12/07 Under review\nKIAN 12/02 PA SUB.';
+    const row = ["400547278", "Call in", "Cy Poe", note, "Tech", "12/09/2026", "CL-Completed", "12/01/2026"];
+    const text = [HEADERS, whole("4187522999"), row, whole("4187524131")].map((r) => r.map((c) => `"${c}"`).join(",")).join("\r\n");
+    const rows = await readImportFile(new File([text], "t.csv", { type: "text/csv" }));
+    expect(rows[1]).toMatchObject({ TicketNo: "400547278", NoteInternal: note, StatusDesc: "CL-Completed", ScheduleDate: "2026-12-09" });
+    const s = await importTickets(rows, undefined, { dryRun: true });
+    expect(s.added).toEqual(["4187522999", "400547278", "4187524131"]);
+    expect([s.noteRows, s.cutOffRows]).toEqual([[], []]);
+  });
+
+  it("don't stop the file from being recognised when they're at the top", async () => {
+    const rows = await readImportFile(new File([quoted([SPLIT[0], ...SPLIT.slice(2)])], "t.csv", { type: "text/csv" }));
+    expect(looksLikeTicketExport(rows)).toBe(true);
   });
 });
