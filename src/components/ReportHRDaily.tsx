@@ -652,6 +652,7 @@ const HIRING_COLUMNS = [
   { key: "status", label: "Status" },
   { key: "screeningDate", label: "Screening Date" },
   { key: "interviewDate", label: "Interview Date" },
+  { key: "trainingDate", label: "Training Date" },
   { key: "accountStatus", label: "Account Status" },
   { key: "forms", label: "Forms" },
   { key: "note", label: "Notes" },
@@ -1978,7 +1979,7 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
   // tri-state (All/Has/None). Same pattern Ticket Attendance and Absent
   // List's own header filters already use.
   type HiringTriState = "all" | "has" | "none";
-  type HiringFilterMenuKey = "position" | "branch" | "branchManager" | "assignedInterviewer" | "outreach" | "status" | "cv" | "accountStatus" | "note" | "contact" | "documentVerified" | "screeningDate" | "interviewDate";
+  type HiringFilterMenuKey = "position" | "branch" | "branchManager" | "assignedInterviewer" | "outreach" | "status" | "cv" | "accountStatus" | "note" | "contact" | "documentVerified" | "screeningDate" | "interviewDate" | "trainingDate";
   const [hiringFilterMenu, setHiringFilterMenu] = useState<HiringFilterMenuKey | null>(null);
   const [hiringPositionFilter, setHiringPositionFilter] = useState<Set<string>>(new Set());
   const [hiringBranchFilter, setHiringBranchFilter] = useState<Set<string>>(new Set());
@@ -1996,6 +1997,8 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
   const [hiringDocumentVerifiedFilter, setHiringDocumentVerifiedFilter] = useState<HiringTriState>("all");
   const [hiringScreeningDateFilter, setHiringScreeningDateFilter] = useState<Set<string>>(new Set());
   const [hiringInterviewDateFilter, setHiringInterviewDateFilter] = useState<Set<string>>(new Set());
+  // Training Date column filter: candidates whose training START date is one of the ticked dates.
+  const [hiringTrainingDateFilter, setHiringTrainingDateFilter] = useState<Set<string>>(new Set());
   // Screening Date column sort — null (default) leaves candidates in their
   // natural load order; clicking the header cycles null -> desc (soonest/
   // most-recent screening date first) -> asc -> null again. Undated
@@ -2010,6 +2013,11 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
   const [hiringInterviewDateSortDir, setHiringInterviewDateSortDir] = useState<"asc" | "desc" | null>(null);
   const cycleHiringInterviewDateSort = () => {
     setHiringInterviewDateSortDir((cur) => (cur === null ? "desc" : cur === "desc" ? "asc" : null));
+  };
+  // Same sort behavior again, for the Training Date column (training start date).
+  const [hiringTrainingDateSortDir, setHiringTrainingDateSortDir] = useState<"asc" | "desc" | null>(null);
+  const cycleHiringTrainingDateSort = () => {
+    setHiringTrainingDateSortDir((cur) => (cur === null ? "desc" : cur === "desc" ? "asc" : null));
   };
 
   // Column visibility (persisted) — Candidate/Actions always show; the rest
@@ -3076,6 +3084,14 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
     const labels = isoDates.map((iso) => new Date(iso + "T00:00:00").toLocaleDateString());
     return visibleCandidates.some((c) => !c.interviewDate) ? [...labels, "No date"] : labels;
   }, [visibleCandidates]);
+  // Training Date = the training START date (what HR picks in the Training dialog), any status.
+  const hiringTrainingDateLabel = (c: Candidate): string =>
+    c.trainingStartDate ? new Date(c.trainingStartDate + "T00:00:00").toLocaleDateString() : "No date";
+  const hiringTrainingDateOptions = useMemo(() => {
+    const isoDates = Array.from(new Set(visibleCandidates.filter((c) => c.trainingStartDate).map((c) => c.trainingStartDate as string))).sort();
+    const labels = isoDates.map((iso) => new Date(iso + "T00:00:00").toLocaleDateString());
+    return visibleCandidates.some((c) => !c.trainingStartDate) ? [...labels, "No date"] : labels;
+  }, [visibleCandidates]);
 
   // Search/Status filters narrow what the table shows — KPI tiles and the
   // tab badge count stay based on visibleCandidates (unfiltered) above.
@@ -3141,6 +3157,9 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
     if (hiringInterviewDateFilter.size > 0) {
       result = result.filter((c) => hiringInterviewDateFilter.has(hiringInterviewDateLabel(c)));
     }
+    if (hiringTrainingDateFilter.size > 0) {
+      result = result.filter((c) => hiringTrainingDateFilter.has(hiringTrainingDateLabel(c)));
+    }
     if (hiringScreeningDateSortDir) {
       const dir = hiringScreeningDateSortDir === "asc" ? 1 : -1;
       result = [...result].sort((a, b) => {
@@ -3157,6 +3176,15 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
         if (!a.interviewDate) return 1; // undated always last, either direction
         if (!b.interviewDate) return -1;
         return dir * a.interviewDate.localeCompare(b.interviewDate);
+      });
+    }
+    if (hiringTrainingDateSortDir) {
+      const dir = hiringTrainingDateSortDir === "asc" ? 1 : -1;
+      result = [...result].sort((a, b) => {
+        if (!a.trainingStartDate && !b.trainingStartDate) return 0;
+        if (!a.trainingStartDate) return 1; // undated always last, either direction
+        if (!b.trainingStartDate) return -1;
+        return dir * a.trainingStartDate.localeCompare(b.trainingStartDate);
       });
     }
     return result;
@@ -3176,8 +3204,10 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
     hiringDocumentVerifiedFilter,
     hiringScreeningDateFilter,
     hiringInterviewDateFilter,
+    hiringTrainingDateFilter,
     hiringScreeningDateSortDir,
     hiringInterviewDateSortDir,
+    hiringTrainingDateSortDir,
     employeeEmailSet,
   ]);
 
@@ -20151,7 +20181,7 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
                 <input value={hiringSearch} onChange={(e) => setHiringSearch(e.target.value)} placeholder="Name, phone, email, source, ZIP…" title="Search by name, position, branch, contact number, email, source (e.g. Indeed) or ZIP (finds the branch that covers it)" className="glass-input text-sm py-1.5 pl-8 pr-3 rounded-md w-64" />
               </div>
             </div>
-            {(hiringSearch || hiringStatusFilter.size > 0 || hiringPositionFilter.size > 0 || hiringBranchFilter.size > 0 || hiringBranchManagerFilter.size > 0 || hiringAssignedInterviewerFilter.size > 0 || hiringOutreachFilter.size > 0 || hiringCvFilter !== "all" || hiringAccountStatusFilter !== "all" || hiringNoteFilter !== "all" || hiringContactFilter !== "all" || hiringDocumentVerifiedFilter !== "all" || hiringScreeningDateFilter.size > 0 || hiringInterviewDateFilter.size > 0) && (
+            {(hiringSearch || hiringStatusFilter.size > 0 || hiringPositionFilter.size > 0 || hiringBranchFilter.size > 0 || hiringBranchManagerFilter.size > 0 || hiringAssignedInterviewerFilter.size > 0 || hiringOutreachFilter.size > 0 || hiringCvFilter !== "all" || hiringAccountStatusFilter !== "all" || hiringNoteFilter !== "all" || hiringContactFilter !== "all" || hiringDocumentVerifiedFilter !== "all" || hiringScreeningDateFilter.size > 0 || hiringInterviewDateFilter.size > 0 || hiringTrainingDateFilter.size > 0) && (
               <button
                 onClick={() => {
                   setHiringSearch("");
@@ -20168,6 +20198,7 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
                   setHiringDocumentVerifiedFilter("all");
                   setHiringScreeningDateFilter(new Set());
                   setHiringInterviewDateFilter(new Set());
+                  setHiringTrainingDateFilter(new Set());
                 }}
                 className="btn text-sm px-3 mb-0.5"
               >
@@ -20489,6 +20520,29 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
                       className={`ml-1 inline-flex align-middle ${hiringInterviewDateSortDir ? "text-blue-400" : "text-muted-foreground hover:text-slate-300"}`}
                     >
                       {hiringInterviewDateSortDir === "asc" ? (
+                        <ChevronUp className="h-3 w-3" />
+                      ) : (
+                        <ChevronDown className="h-3 w-3" />
+                      )}
+                    </button>
+                  </th>
+                )}
+                {isHiringColVisible("trainingDate") && (
+                  <th className="px-4 py-3 text-left text-xs text-muted-foreground uppercase relative whitespace-nowrap">
+                    {renderHiringMultiSelectHeader("trainingDate", "Training Date", hiringTrainingDateOptions, hiringTrainingDateFilter, setHiringTrainingDateFilter)}
+                    <button
+                      type="button"
+                      onClick={cycleHiringTrainingDateSort}
+                      title={
+                        hiringTrainingDateSortDir === "desc"
+                          ? "Sorted newest first — click for oldest first"
+                          : hiringTrainingDateSortDir === "asc"
+                          ? "Sorted oldest first — click to clear sort"
+                          : "Sort by Training Date"
+                      }
+                      className={`ml-1 inline-flex align-middle ${hiringTrainingDateSortDir ? "text-blue-400" : "text-muted-foreground hover:text-slate-300"}`}
+                    >
+                      {hiringTrainingDateSortDir === "asc" ? (
                         <ChevronUp className="h-3 w-3" />
                       ) : (
                         <ChevronDown className="h-3 w-3" />
@@ -20966,6 +21020,20 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
                           <div>{new Date(c.interviewDate + "T00:00:00").toLocaleDateString()}</div>
                           {c.interviewTime && (
                             <div className="text-[10px] opacity-80">{formatHHMM(c.interviewTime)}{c.interviewTimezone ? ` ${c.interviewTimezone}` : ""}</div>
+                          )}
+                        </div>
+                      ) : (
+                        <span className="text-muted-foreground">—</span>
+                      )}
+                    </td>
+                    )}
+                    {isHiringColVisible("trainingDate") && (
+                    <td className="px-4 py-3 text-sm text-slate-200 whitespace-nowrap">
+                      {c.trainingStartDate ? (
+                        <div className={c.status === "training" ? candidateStatusTextColor(c.status) : undefined} title="Training start date (end date below, when set)">
+                          <div>{new Date(c.trainingStartDate + "T00:00:00").toLocaleDateString()}</div>
+                          {c.trainingEndDate && (
+                            <div className="text-[10px] opacity-80">to {new Date(c.trainingEndDate + "T00:00:00").toLocaleDateString()}</div>
                           )}
                         </div>
                       ) : (
