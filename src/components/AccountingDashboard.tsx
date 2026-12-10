@@ -47,6 +47,7 @@ import {
   Search,
   Building2,
   Car,
+  ChartLine,
 } from "lucide-react";
 import * as XLSX from "xlsx";
 import type { ModuleDef, SubModuleDef } from "@/lib/modules";
@@ -104,9 +105,10 @@ import { ExpenseTrackingPage } from "@/components/ExpenseTrackingPage";
 import { TicketAttendanceTab } from "@/components/TicketAttendanceTab";
 import { TicketTimeDisputesTab } from "@/components/TicketTimeDisputesTab";
 import { BranchManagerCommissionTab } from "@/components/BranchManagerCommissionTab";
-import { getPayrollPeriodLocks, isLockedFor, isScopedReopen, lockStateOf, formatCentral, payrollLockAreaLabel, timeLeft, type PayrollPeriodLock } from "@/lib/supabase/payrollPeriodLocks";
+import { getPayrollPeriodLocks, isLockedFor, isScopedReopen, lockStateOf, locksForGroup, formatCentral, payrollLockAreaLabel, payrollLockGroupLabel, payrollLockGroupOf, timeLeft, type PayrollLockGroup, type PayrollPeriodLock } from "@/lib/supabase/payrollPeriodLocks";
 import { ReviewedPeriodsTab } from "@/components/ReviewedPeriodsTab";
 import { PayrollHistoryTab } from "@/components/PayrollHistoryTab";
+import { PayrollTrendTab } from "@/components/PayrollTrendTab";
 import { upsertPayrollReviewBreakdown, type PayrollReviewAmounts } from "@/lib/supabase/payrollReviewBreakdowns";
 import { getCompanyEmployeeRequests, updateEmployeeRequestStatus, linkPayrollDisputeCustomPayItem, modifyPayrollDispute, restorePayrollDisputeOriginal, type EmployeeRequestRow } from "@/lib/supabase/employeeRequests";
 import { setTicketOnsiteCheckIn } from "@/lib/supabase/tickets";
@@ -921,7 +923,7 @@ function parseGmailRegionParam(value: string | null): GmailRegion {
   return value === "PH" ? "PH" : "US";
 }
 
-type AccountingDashboardTabId = "traineeMonitoring" | "overview" | "payroll" | "mileage" | "payrollDisputes" | "reports" | "flashTech" | "ticketAttendance" | "ticketTimeDisputes" | "carIq" | "branchCommission" | "reviewedPeriods" | "payrollHistory" | "branchRates";
+type AccountingDashboardTabId = "traineeMonitoring" | "overview" | "payroll" | "mileage" | "payrollDisputes" | "reports" | "flashTech" | "ticketAttendance" | "ticketTimeDisputes" | "carIq" | "branchCommission" | "reviewedPeriods" | "payrollHistory" | "payrollTrend" | "branchRates";
 // Shared by the top tab row and the floating left quick-nav so the two
 // never drift out of sync.
 const ACCOUNTING_DASHBOARD_TABS: { id: AccountingDashboardTabId; label: string; Icon: typeof History }[] = [
@@ -938,6 +940,7 @@ const ACCOUNTING_DASHBOARD_TABS: { id: AccountingDashboardTabId; label: string; 
   { id: "ticketTimeDisputes", label: "Ticket Time Disputes", Icon: Clock },
   { id: "reviewedPeriods", label: "Reviewed Periods", Icon: Check },
   { id: "payrollHistory", label: "Payroll History", Icon: History },
+  { id: "payrollTrend", label: "Payroll Trend", Icon: ChartLine },
 
 ];
 
@@ -984,7 +987,7 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
   };
   const [persistedTab, setActiveTab] = usePersistedTab<AccountingDashboardTabId>(
     "ahs:accounting-dashboard-active-tab",
-    ["overview", "payroll", "traineeMonitoring", "mileage", "payrollDisputes", "flashTech", "reports", "ticketAttendance", "ticketTimeDisputes", "branchCommission", "reviewedPeriods", "payrollHistory", "branchRates"],
+    ["overview", "payroll", "traineeMonitoring", "mileage", "payrollDisputes", "flashTech", "reports", "ticketAttendance", "ticketTimeDisputes", "branchCommission", "reviewedPeriods", "payrollHistory", "payrollTrend", "branchRates"],
     "overview",
   );
   const activeTab: AccountingDashboardTabId = techScoped ? "payroll" : persistedTab;
@@ -1828,15 +1831,27 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
     const tick = setInterval(() => setLockClock(new Date()), 30_000);
     return () => { cancelled = true; clearInterval(reload); clearInterval(tick); };
   }, []);
-  const genLock = payrollLocks.find((l) => l.periodStart === genStart && l.periodEnd === genEnd)
-    ?? payrollLocks.find((l) => genStart && genEnd && l.periodStart <= genEnd && l.periodEnd >= genStart && lockStateOf(l, lockClock).kind === "locked")
-    ?? null;
-  const genLockState = lockStateOf(genLock, lockClock);
-  // Locked, or reopened only for other editors (migration 0485). Per-employee
-  // and per-area limits are left to the detail modal and the database.
-  const genLocked = isLockedFor(genLock, { editorId: myProfileId }, lockClock);
-  const genLockedNotice = genLocked && genLock
-    ? `Payroll for ${formatLockPeriod(genLock.periodStart, genLock.periodEnd, formatISODate)} locked ${formatCentral(genLock.lockAt)}.`
+  // PH, US Office and Technician payroll each have their own cutoff (0518):
+  // the selected period's lock for one of them.
+  const periodLockFor = (group: PayrollLockGroup) => {
+    const ls = locksForGroup(payrollLocks, group);
+    return ls.find((l) => l.periodStart === genStart && l.periodEnd === genEnd)
+      ?? ls.find((l) => genStart && genEnd && l.periodStart <= genEnd && l.periodEnd >= genStart && lockStateOf(l, lockClock).kind === "locked")
+      ?? null;
+  };
+  const lockGroupOfEmp = (emp: SupabaseEmployee) => payrollLockGroupOf({ assignedBranch: emp.assigned_branch, role: emp.role });
+  // The banner: the payrolls on screen — PH, or US Office + Technician (one
+  // lock before 0518 covers all, so it's shown once).
+  const bannerLocks = (techScoped ? (["tech"] as const) : effectiveCurrency === "PHP" ? (["ph"] as const) : (["us_office", "tech"] as const))
+    .map((group) => ({ group, lock: periodLockFor(group) }))
+    .filter((x, i, all): x is { group: PayrollLockGroup; lock: PayrollPeriodLock } => !!x.lock && all.findIndex((y) => y.lock?.id === x.lock!.id) === i);
+  // The open employee's payroll. Locked, or reopened only for other editors
+  // (migration 0485). Per-employee and per-area limits are left to the
+  // detail modal and the database.
+  const detailLock = detailEmployee ? periodLockFor(lockGroupOfEmp(detailEmployee)) : null;
+  const detailLocked = isLockedFor(detailLock, { editorId: myProfileId }, lockClock);
+  const detailLockedNotice = detailLocked && detailLock
+    ? `${detailLock.grouped ? payrollLockGroupLabel(detailLock.group) : "Payroll"} for ${formatLockPeriod(detailLock.periodStart, detailLock.periodEnd, formatISODate)} locked ${formatCentral(detailLock.lockAt)}.`
     : null;
   const payPeriodOptions = useMemo(() => listPayPeriods(), []);
 
@@ -5043,7 +5058,8 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
         </Link>}
       </nav>
 
-      <main className="flex-1 min-w-0 max-w-[1600px] mx-auto w-full pl-16 pr-4 py-4">
+      {/* Payroll Trend is a wide period-by-period table + graph: let it use the whole screen. */}
+      <main className={`flex-1 min-w-0 ${activeTab === "payrollTrend" ? "max-w-none" : "max-w-[1600px]"} mx-auto w-full pl-16 pr-4 py-4`}>
 
         {/* Header */}
         <div className="mb-3">
@@ -5213,25 +5229,32 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
         />}
         {activeTab === "payroll" && (
           <div className="space-y-3">
-            {genLock && genLockState.kind !== "none" && (
-              <div className={`rounded-lg border px-3 py-2 text-xs ${
-                genLockState.kind === "locked" ? "border-red-400/30 bg-red-500/10 text-red-200"
-                : genLockState.kind === "reopened" ? "border-amber-400/30 bg-amber-500/10 text-amber-200"
-                : "border-sky-400/30 bg-sky-500/10 text-sky-200"
-              }`}>
-                {genLockState.kind === "locked" ? (
-                  <>🔒 <b>Locked.</b> Payroll for {formatLockPeriod(genLock.periodStart, genLock.periodEnd, formatISODate)} closed {formatCentral(genLock.lockAt)}. Everything is view-only; Internal Notes stay open. An Admin can reopen it from Admin → Payroll Locks.</>
-                ) : genLockState.kind === "reopened" ? (
-                  <>
-                    🔓 <b>{isScopedReopen(genLockState.scope) ? "Partly reopened" : "Reopened"}</b> until {formatCentral(genLockState.until)} ({timeLeft(genLockState.until, lockClock)} left){genLockState.reason ? `: ${genLockState.reason}` : ""}. It locks again by itself then.
-                    {genLockState.scope.areas.length > 0 && <> Only {genLockState.scope.areas.map(payrollLockAreaLabel).join(", ")} can be changed.</>}
-                    {genLocked && <> It isn't reopened for you, so this page stays view-only.</>}
-                  </>
-                ) : (
-                  <>⏳ <b>Payroll cutoff:</b> {formatCentral(genLockState.lockAt)} ({timeLeft(genLockState.lockAt, lockClock)} left). After that, nothing in {formatLockPeriod(genLock.periodStart, genLock.periodEnd, formatISODate)} can be changed.</>
-                )}
-              </div>
-            )}
+            {bannerLocks.map(({ group, lock }) => {
+              const st = lockStateOf(lock, lockClock);
+              if (st.kind === "none") return null;
+              // "US Office Payroll" — or just "Payroll" while one lock covers everyone (before 0518).
+              const who = lock.grouped ? payrollLockGroupLabel(group) : "Payroll";
+              const lockedForMe = isLockedFor(lock, { editorId: myProfileId }, lockClock);
+              return (
+                <div key={lock.id} className={`rounded-lg border px-3 py-2 text-xs ${
+                  st.kind === "locked" ? "border-red-400/30 bg-red-500/10 text-red-200"
+                  : st.kind === "reopened" ? "border-amber-400/30 bg-amber-500/10 text-amber-200"
+                  : "border-sky-400/30 bg-sky-500/10 text-sky-200"
+                }`}>
+                  {st.kind === "locked" ? (
+                    <>🔒 <b>{lock.grouped ? `${who} locked.` : "Locked."}</b> {who} for {formatLockPeriod(lock.periodStart, lock.periodEnd, formatISODate)} closed {formatCentral(lock.lockAt)}. {lock.grouped ? "Its employees are" : "Everything is"} view-only; Internal Notes stay open. An Admin can reopen it from Admin → Payroll Locks.</>
+                  ) : st.kind === "reopened" ? (
+                    <>
+                      🔓 <b>{lock.grouped ? `${who} ` : ""}{isScopedReopen(st.scope) ? (lock.grouped ? "partly reopened" : "Partly reopened") : (lock.grouped ? "reopened" : "Reopened")}</b> until {formatCentral(st.until)} ({timeLeft(st.until, lockClock)} left){st.reason ? `: ${st.reason}` : ""}. It locks again by itself then.
+                      {st.scope.areas.length > 0 && <> Only {st.scope.areas.map(payrollLockAreaLabel).join(", ")} can be changed.</>}
+                      {lockedForMe && <> It isn't reopened for you, so it stays view-only.</>}
+                    </>
+                  ) : (
+                    <>⏳ <b>{lock.grouped ? `${who} cutoff:` : "Payroll cutoff:"}</b> {formatCentral(st.lockAt)} ({timeLeft(st.lockAt, lockClock)} left). After that, nothing in {formatLockPeriod(lock.periodStart, lock.periodEnd, formatISODate)} can be changed{lock.grouped ? ` for ${who}` : ""}.</>
+                  )}
+                </div>
+              );
+            })}
             {/* Actions bar */}
             <div className="flex flex-wrap gap-3 items-center">
               <div className="flex items-center gap-2">
@@ -6761,6 +6784,17 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
             myName={displayName || email || null}
           />
         )}
+        {activeTab === "payrollTrend" && (
+          <PayrollTrendTab
+            runs={payrollRuns}
+            lineItems={payrollLineItems}
+            employees={employees}
+            deactivatedOn={new Map(employees.filter((e) => !e.isActive).map((e) => {
+              const change = statusChanges.get(e.id);
+              return [e.id, change?.action === "user_deactivated" ? change.date ?? change.at ?? null : null] as const;
+            }))}
+          />
+        )}
 
 
         {/* ── Flash Tech Tab ───────────────────────────────────────────────── */}
@@ -7417,44 +7451,15 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
             };
           })()}
           nextBusy={nextBusy}
-          payrollLocks={payrollLocks}
-          onNext={
-            isTechRole(detailEmployee) && genLocked
-              ? () => setWizardStep("activity")
-              : isTechRole(detailEmployee)
-              ? async (mode, stateTotal) => {
-                  setNextBusy(true);
-                  try {
-                    // stateTotal is the payroll detail step's flat, per-day
-                    // state-minimum-wage-floor match — it has no visibility
-                    // into this technician's incentive/bonus pay, so it
-                    // can't know about the FLSA weighted-regular-rate OT
-                    // premium already folded into techHourlyPayCompanyOnly
-                    // below. Only save it as an override when it's actually
-                    // HIGHER than that live, already-correct company figure
-                    // — a real state-floor shortfall — otherwise saving it
-                    // would freeze a stale, lower number over the correct
-                    // one the moment any incentive pay pushes the weighted
-                    // rate up (which is most of the time), exactly the kind
-                    // of silent regression that bit Baolin Zhang's period.
-                    const companyTotal = payrollRows.find((r) => r.employee.id === detailEmployee.id && r.isTechPortion)?.techHourlyPayCompanyOnly ?? 0;
-                    if (mode === "state" && stateTotal > companyTotal + 0.005) {
-                      await setHourlyOtOverride(detailEmployee.id, genStart, genEnd, stateTotal, displayName || email || null);
-                    } else {
-                      await clearHourlyOtOverride(detailEmployee.id, genStart, genEnd);
-                    }
-                    await loadHourlyOtOverrides();
-                    setWizardStep("activity");
-                  } catch (err) {
-                    toast.error(err instanceof Error ? err.message : "Failed to save the pay mode for this technician.");
-                  } finally {
-                    setNextBusy(false);
-                  }
-                }
-              : undefined
-          }
+          payrollLocks={locksForGroup(payrollLocks, lockGroupOfEmp(detailEmployee))}
+          // Next only opens the Tech Activity Report. The Company / State pay
+          // mode is decided and saved there alone (it picks State itself when a
+          // match is due, waits for the period to load, and saves only when the
+          // amount changed). Saving it here too raced the page load and was
+          // refused under a Taxes / Review-only reopen (Darius Brown, 12/10).
+          onNext={isTechRole(detailEmployee) ? () => setWizardStep("activity") : undefined}
           onDone={
-            !isTechRole(detailEmployee) && !genLocked
+            !isTechRole(detailEmployee) && !detailLocked
               ? async () => {
                   // Same guard generatePayroll() already has — without it, a
                   // momentarily-inverted date range (Start picked after End,
@@ -7495,6 +7500,10 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
       {detailEmployee && wizardStep === "activity" && (() => {
         const activityRow = payrollRows.find((r) => r.employee.id === detailEmployee.id && r.isTechPortion);
         if (!activityRow) return null;
+        // The pay mode is saved as a Custom lines change (payroll_hourly_ot_overrides).
+        // In a reopen without Custom lines (e.g. Taxes / Review only), don't try to
+        // save it — the database would refuse it with a lock error.
+        const otModeLocked = !detailLocked && isLockedFor(detailLock, { editorId: myProfileId, employeeId: detailEmployee.id, area: "custom_lines" }, lockClock);
         return (
           <TechActivityReportModal
             row={activityRow}
@@ -7512,10 +7521,11 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
             onClose={() => { setDetailEmployee(null); setWizardStep("detail"); }}
             onPrev={techScoped ? undefined : () => setWizardStep("detail")}
             readOnly={techScoped}
-            lockedNotice={genLockedNotice}
+            lockedNotice={detailLockedNotice}
             stateRegularAmount={hourlyOtOverrides.get(detailEmployee.id)?.regularAmount ?? null}
+            hourlyOtModeLocked={otModeLocked}
             onSetHourlyOtMode={
-              isTechRole(detailEmployee) && !techScoped && !genLocked
+              isTechRole(detailEmployee) && !techScoped && !detailLocked && !otModeLocked
                 ? async (mode, total, regularAmount) => {
                     setNextBusy(true);
                     try {
@@ -7535,7 +7545,7 @@ export function AccountingDashboard({ mod, sub }: { mod: ModuleDef; sub: SubModu
             }
             hourlyOtModeBusy={nextBusy}
             doneBusy={reviewBusy}
-            onDone={techScoped || genLocked ? undefined : async (breakdown) => {
+            onDone={techScoped || detailLocked ? undefined : async (breakdown) => {
               // Same guard as the office path above and generatePayroll()
               // itself — see that comment for why this matters.
               if (!genStart || !genEnd || genStart > genEnd) {

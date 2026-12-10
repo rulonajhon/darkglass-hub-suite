@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/supabase/client", () => ({ supabase: {} }));
 
-import { EMPTY_REOPEN_SCOPE, extendedUntil, isLockedFor, lockStateOf, type PayrollPeriodLock } from "./payrollPeriodLocks";
+import { EMPTY_REOPEN_SCOPE, extendedUntil, isLockedFor, locksForGroup, lockStateOf, payrollLockGroupOf, type PayrollPeriodLock } from "./payrollPeriodLocks";
 
 describe("payroll lock — extending a reopen", () => {
   it("adds hours and minutes to the current end, not to now", () => {
@@ -14,6 +14,8 @@ describe("payroll lock — extending a reopen", () => {
 const now = new Date("2026-11-30T16:00:00Z");
 const lock = (over: Partial<PayrollPeriodLock> = {}): PayrollPeriodLock => ({
   id: "l1",
+  group: "tech",
+  grouped: true,
   periodStart: "2026-11-08",
   periodEnd: "2026-11-21",
   lockAt: "2026-11-24T17:01:00Z",
@@ -59,5 +61,21 @@ describe("payroll lock — who a reopen covers", () => {
 
   it("locks again by itself when the reopen ends", () => {
     expect(isLockedFor(reopened({ editors: ["shin"] }), { editorId: "shin" }, new Date("2026-11-30T19:00:00Z"))).toBe(true);
+  });
+});
+
+describe("payroll lock — separate PH / US Office / Technician cutoffs", () => {
+  it("puts each employee on one payroll", () => {
+    expect(payrollLockGroupOf({ assignedBranch: "Philippines", role: "CSR" })).toBe("ph");
+    expect(payrollLockGroupOf({ assignedBranch: "Philippines", role: "TECHNICIAN" })).toBe("ph");
+    expect(payrollLockGroupOf({ assignedBranch: "Dallas", role: "TECHNICIAN" })).toBe("tech");
+    expect(payrollLockGroupOf({ assignedBranch: "Dallas", role: "Branch Manager" })).toBe("tech");
+    expect(payrollLockGroupOf({ assignedBranch: "Dallas", role: "CSR_MANAGER" })).toBe("us_office");
+    expect(payrollLockGroupOf({ assignedBranch: null, role: null })).toBe("us_office");
+  });
+  it("a payroll sees only its own locks, plus a lock from before the split", () => {
+    const locks = [lock({ id: "ph", group: "ph" }), lock({ id: "tech", group: "tech" }), lock({ id: "old", grouped: false })];
+    expect(locksForGroup(locks, "ph").map((l) => l.id)).toEqual(["ph", "old"]);
+    expect(locksForGroup(locks, "us_office").map((l) => l.id)).toEqual(["old"]);
   });
 });

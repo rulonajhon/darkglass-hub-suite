@@ -192,6 +192,34 @@ export async function deletePayrollReviewBreakdown(id: string): Promise<void> {
   if (error) throw new Error(friendly(error.message));
 }
 
+/** Every row for periods starting within a date range, oldest first — Payroll Trend. Paged past 1,000 rows. */
+export async function getPayrollReviewBreakdownsInRange(fromDate: string, toDate: string): Promise<PayrollReviewBreakdown[]> {
+  if (!fromDate || !toDate) return [];
+  const PAGE = 1000;
+  const page = (columns: string, from: number) =>
+    supabase
+      .from("payroll_review_breakdowns")
+      .select(columns)
+      .gte("period_start", fromDate)
+      .lte("period_start", toDate)
+      .order("period_start", { ascending: true })
+      .order("id", { ascending: true })
+      .range(from, from + PAGE - 1);
+  let columns = COLUMNS;
+  const out: PayrollReviewBreakdown[] = [];
+  for (let from = 0; ; from += PAGE) {
+    let { data, error } = await page(columns, from);
+    if (error && missingHours(error.message)) {
+      columns = BASE_COLUMNS;
+      ({ data, error } = await page(columns, from));
+    }
+    if (error) throw new Error(friendly(error.message));
+    out.push(...(data ?? []).map(mapRow));
+    if (!data || data.length < PAGE) break;
+  }
+  return out;
+}
+
 /** One person's rows across every period, newest first — Payroll History → By person. */
 export async function getPayrollReviewBreakdownsForProfile(profileId: string): Promise<PayrollReviewBreakdown[]> {
   if (!profileId) return [];

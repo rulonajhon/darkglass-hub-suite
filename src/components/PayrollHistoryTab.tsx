@@ -60,7 +60,7 @@ const REVIEW_LINES: { key: keyof PayrollReviewAmounts; label: string; subtract?:
   { key: "pretaxInsurance", label: "Pre-tax insurance", subtract: true },
 ];
 
-interface HistoryRow {
+export interface HistoryRow {
   id: string;
   /** null = reviewed/broken down but not in the saved payroll run. */
   li: PayrollHistoryLineItem | null;
@@ -157,7 +157,7 @@ const hrs = (n: number) => n.toFixed(2);
  * technician's reviewed breakdown as the final gross and their tax lines
  * taken off. Shared by the By period and By person views.
  */
-function buildHistoryRow(
+export function buildHistoryRow(
   id: string,
   emp: PayrollHistoryPerson | undefined,
   li: PayrollHistoryLineItem | null,
@@ -215,7 +215,7 @@ function buildHistoryRow(
  * adjustments, plus a technician's custom-line deductions, pre-tax
  * insurance and mileage from the reviewed breakdown.
  */
-function splitPay(r: HistoryRow, review: PayrollReviewBreakdown | undefined) {
+export function splitPay(r: HistoryRow, review: PayrollReviewBreakdown | undefined) {
   const out = { taxes: 0, deductions: 0, reimbursements: 0 };
   for (const a of r.adjustments) {
     const amount = Math.abs(Number(a.amount) || 0);
@@ -1402,8 +1402,8 @@ function PayBreakdown({
 }
 
 // How a custom pay line reads in Payroll History's quantities view.
-type LineKind = "tickets" | "bonus" | "mileage" | "reimbursement" | "deduction";
-function lineKind(item: TechCustomPayItem): LineKind {
+export type LineKind = "tickets" | "bonus" | "mileage" | "reimbursement" | "deduction";
+export function lineKind(item: TechCustomPayItem): LineKind {
   const amount = item.value * item.rate;
   if (/bonus|ltp|performance|incentive/i.test(item.label)) return "bonus";
   if (/deduct|insur|pre-?tax|overpaid/i.test(item.label) || (!item.isWageIncludable && amount < 0)) return "deduction";
@@ -1418,6 +1418,57 @@ const KIND_LABELS: Record<LineKind, string> = {
   reimbursement: "Other reimbursements",
   deduction: "Deductions",
 };
+/**
+ * Ticket categories on the custom lines, by name ("Week 1 Minor" + "Week 2
+ * Minor" = Minor). Checked in this order, so "SQT Redo" is a Redo. Only these
+ * count as tickets — commission / review / tip lines carry dollars or a
+ * percent base as their quantity (A'Dejaun Tyson 10/11–10/24: "OW Commission"
+ * 50 × $0.20 was counted as 50 tickets, 99 instead of 49).
+ */
+export const TICKET_CATEGORIES = [
+  { key: "redo", label: "Redo", re: /\bredo\b/i },
+  { key: "carryover", label: "Carryover", re: /\bcarry\s*-?\s*over\b/i },
+  { key: "sqt", label: "SQT", re: /\bsqt\b/i },
+  { key: "major", label: "Major", re: /\bmajor\b/i },
+  { key: "minor", label: "Minor", re: /\bminor\b/i },
+  { key: "seal", label: "Seal", re: /\bseal/i },
+  { key: "twoMan", label: "2 Man", re: /\b(2\s*man|two\s*(man|tech))\b/i },
+] as const;
+export type TicketCategoryKey = (typeof TICKET_CATEGORIES)[number]["key"];
+
+/** Tickets per category on one person's custom lines; a category with no line is left out. */
+export function ticketCategoryCounts(items: TechCustomPayItem[]): Map<TicketCategoryKey, number> {
+  const out = new Map<TicketCategoryKey, number>();
+  for (const item of items) {
+    if (lineKind(item) !== "tickets" || !Number.isFinite(item.value)) continue;
+    const cat = TICKET_CATEGORIES.find((c) => c.re.test(item.label));
+    if (!cat) continue;
+    // A paid ticket has a per-ticket rate; Redo's rate is the minus amount per redo.
+    if (cat.key !== "redo" && item.rate < 1) continue;
+    out.set(cat.key, (out.get(cat.key) ?? 0) + item.value);
+  }
+  return out;
+}
+
+/**
+ * Tickets and miles behind a technician's custom lines (Finance, 2026-10-20):
+ * tickets = every ticket category but Redo (see TICKET_CATEGORIES); miles =
+ * per-mile lines only (rate under $1/mi) — a line entered as dollars × $1, or
+ * a lump sum, has no mile count.
+ */
+export function customLineQuantities(items: TechCustomPayItem[]): { tickets: number; miles: number; lumpMileage: boolean; hasTickets: boolean; hasMileage: boolean } {
+  const ticketLines = items.filter((i) => lineKind(i) === "tickets");
+  const mileageLines = items.filter((i) => lineKind(i) === "mileage");
+  const perMile = mileageLines.filter((i) => i.rate > 0 && i.rate < 1);
+  const byCategory = ticketCategoryCounts(items);
+  return {
+    tickets: [...byCategory.entries()].reduce((sum, [k, n]) => (k === "redo" ? sum : sum + n), 0),
+    miles: perMile.reduce((sum, i) => sum + i.value, 0),
+    lumpMileage: mileageLines.length > perMile.length,
+    hasTickets: ticketLines.length > 0,
+    hasMileage: perMile.length > 0,
+  };
+}
 const fmtQty = (n: number) => (Number.isInteger(n) ? String(n) : n.toFixed(2));
 const weekLabel = (iso: string | null) => (iso ? `Wk ${Number(iso.slice(5, 7))}/${Number(iso.slice(8, 10))}` : "");
 
@@ -1448,13 +1499,7 @@ function PayQuantities({ row: r, review, periodStart, periodEnd }: { row: Histor
     }
     return m;
   }, [items]);
-  // Ticket lines with a positive per-ticket rate (Redo reductions aren't extra tickets).
-  const tickets = (groups.get("tickets") ?? []).filter((i) => i.rate > 0).reduce((sum, i) => sum + i.value, 0);
-  // Per-mile lines only (value = miles at e.g. $0.20–$0.50/mi) — a line entered as dollars × $1, or a lump sum, has no mile count.
-  const mileageLines = groups.get("mileage") ?? [];
-  const perMile = mileageLines.filter((i) => i.rate > 0 && i.rate < 1);
-  const miles = perMile.reduce((sum, i) => sum + i.value, 0);
-  const lumpMileage = mileageLines.length > perMile.length;
+  const { tickets, miles, lumpMileage } = customLineQuantities(items ?? []);
   const bonuses = groups.get("bonus") ?? [];
 
   const Stat = ({ label, value, sub }: { label: string; value: string; sub?: string }) => (

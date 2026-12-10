@@ -14,6 +14,10 @@
  *
  * The last row, "Before 09/13/2026 (pre-AHS)", is one lock for everything
  * dated before AHS payroll began — off-cycle ranges like 08/27 – 09/12 too.
+ *
+ * PH, US Office and Technician payroll each have their own cutoffs (one tab
+ * each, migration 0518): a lock only stops changes for the employees on that
+ * payroll.
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
@@ -37,12 +41,16 @@ import {
   isScopedReopen,
   lockStateOf,
   PAYROLL_LOCK_AREAS,
+  PAYROLL_LOCK_GROUPS,
   payrollLockAreaLabel,
+  payrollLockGroupLabel,
+  payrollLockGroupOf,
   relockPayrollPeriod,
   reopenPayrollPeriod,
   setPayrollPeriodLock,
   timeLeft,
   type PayrollLockArea,
+  type PayrollLockGroup,
   type PayrollPeriodLock,
   type PayrollPeriodLockHistory,
   type ReopenScope,
@@ -60,7 +68,17 @@ const ACTION_LABEL: Record<PayrollPeriodLockHistory["action"], string> = {
   removed: "Cutoff removed",
 };
 
-type Person = { id: string; name: string; sub: string; active: boolean; role: string; canEditPayroll: boolean };
+type Person = { id: string; name: string; sub: string; active: boolean; role: string; canEditPayroll: boolean; group: PayrollLockGroup };
+
+const TAB_KEY = "payrollLocks.tab";
+const savedTab = (): PayrollLockGroup => {
+  try {
+    const v = localStorage.getItem(TAB_KEY);
+    return PAYROLL_LOCK_GROUPS.some((g) => g.key === v) ? (v as PayrollLockGroup) : PAYROLL_LOCK_GROUPS[0].key;
+  } catch {
+    return PAYROLL_LOCK_GROUPS[0].key;
+  }
+};
 const personName = (p: ProfileRow) => (p.display_name || "").trim() || p.email;
 
 /** Who can be appointed to edit during a reopen: HR and Accounting people — by role (main or extra) or department. */
@@ -142,6 +160,29 @@ function reopenEdits(history: PayrollPeriodLockHistory[], nameOf: (id: string) =
   return out;
 }
 
+const HISTORY_PAGE = 25;
+const HISTORY_RANGES = [
+  { key: "today", label: "Today" },
+  { key: "yesterday", label: "Yesterday" },
+  { key: "7d", label: "Last 7 days" },
+  { key: "30d", label: "Last 30 days" },
+  { key: "all", label: "All time" },
+  { key: "custom", label: "Pick dates" },
+] as const;
+type HistoryRange = (typeof HISTORY_RANGES)[number]["key"];
+
+/** [from, to] Central Time days (YYYY-MM-DD), inclusive; "" = open. `today` is CT. */
+function historyBounds(range: HistoryRange, today: string, from: string, to: string): [string, string] {
+  switch (range) {
+    case "today": return [today, today];
+    case "yesterday": return [addDaysISO(today, -1), addDaysISO(today, -1)];
+    case "7d": return [addDaysISO(today, -6), today];
+    case "30d": return [addDaysISO(today, -29), today];
+    case "all": return ["", ""];
+    case "custom": return from && to && from > to ? [to, from] : [from, to];
+  }
+}
+
 /** 135 → "2h 15m", 2 → "2m". */
 const fmtMinutes = (m: number) => {
   const d = Math.floor(m / 1440), h = Math.floor((m % 1440) / 60), mm = m % 60;
@@ -160,6 +201,13 @@ export function PayrollLocksPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleD
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [now, setNow] = useState(() => new Date());
+  // Which payroll's cutoffs are shown (remembered on this device).
+  const [tab, setTab] = useState<PayrollLockGroup>(PAYROLL_LOCK_GROUPS[0].key);
+  useEffect(() => { setTab(savedTab()); }, []);
+  const pickTab = (g: PayrollLockGroup) => {
+    setTab(g);
+    try { localStorage.setItem(TAB_KEY, g); } catch { /* private mode */ }
+  };
 
   useEffect(() => {
     const t = setInterval(() => setNow(new Date()), 30_000);
@@ -182,6 +230,7 @@ export function PayrollLocksPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleD
               active: !!p.is_active,
               role: prettyRole(p.role),
               canEditPayroll: [p.role, ...(p.extra_roles ?? [])].some((r) => PAYROLL_EDITOR_ROLES.has(r)) || PAYROLL_EDITOR_DEPT.test((p.department || "").trim()),
+              group: payrollLockGroupOf({ assignedBranch: p.assigned_branch, role: p.role }),
             }))
             .sort((a, b) => Number(b.active) - Number(a.active) || a.name.localeCompare(b.name))
         )
@@ -210,19 +259,45 @@ export function PayrollLocksPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleD
   // The next period (so its cutoff can be declared ahead), every period
   // so far, any locked period older than the picker's list, and the
   // pre-AHS row (everything before 09/13/2026), which sorts last.
+  // This tab's locks. A lock from before migration 0518 has no payroll — it
+  // covers all three, so it shows in every tab.
+  const tabLocks = useMemo(() => locks.filter((l) => !l.grouped || l.group === tab), [locks, tab]);
+  const ungrouped = locks.some((l) => !l.grouped);
+  // History: this payroll's entries, plus the ones from before the split.
+  const tabHistory = useMemo(() => history.filter((h) => h.group === null || h.group === tab), [history, tab]);
+  const tabPeople = useMemo(() => people.filter((p) => p.group === tab), [people, tab]);
+  const tabLabel = payrollLockGroupLabel(tab);
+  // Tabs: a dot while one of the payroll's periods is reopened.
+  const reopenedIn = (g: PayrollLockGroup) => locks.some((l) => (!l.grouped || l.group === g) && lockStateOf(l, now).kind === "reopened");
+
   const periods = useMemo(() => {
     const list = listPayPeriods();
     const next = list[0] ? payPeriodContaining(addDaysISO(list[0].end, 1)) : null;
     const all: PayPeriod[] = next ? [next, ...list] : [...list];
     all.push(PRE_AHS_PERIOD);
-    for (const l of locks) {
+    for (const l of tabLocks) {
       if (!all.some((p) => p.start === l.periodStart && p.end === l.periodEnd)) all.push({ start: l.periodStart, end: l.periodEnd });
     }
     return all.sort((a, b) => b.start.localeCompare(a.start));
-  }, [locks]);
-  const extensions = useMemo(() => extensionMinutes(history), [history]);
-  const edits = useMemo(() => reopenEdits(history, nameOf, extensions), [history, nameOf, extensions]);
-  const lockFor = (p: PayPeriod) => locks.find((l) => l.periodStart === p.start && l.periodEnd === p.end) ?? null;
+  }, [tabLocks]);
+  // History shown: by the day it happened (Central Time), a page at a time.
+  const [histRange, setHistRange] = useState<HistoryRange>("7d");
+  const [histFrom, setHistFrom] = useState("");
+  const [histTo, setHistTo] = useState("");
+  const [histShown, setHistShown] = useState(HISTORY_PAGE);
+  useEffect(() => { setHistShown(HISTORY_PAGE); }, [tab, histRange, histFrom, histTo]);
+  const today = isoToCentralLocal(now.toISOString()).slice(0, 10);
+  const [rangeFrom, rangeTo] = historyBounds(histRange, today, histFrom, histTo);
+  const shownHistory = useMemo(
+    () => tabHistory.filter((h) => {
+      const day = isoToCentralLocal(h.at).slice(0, 10);
+      return (!rangeFrom || day >= rangeFrom) && (!rangeTo || day <= rangeTo);
+    }),
+    [tabHistory, rangeFrom, rangeTo],
+  );
+  const extensions = useMemo(() => extensionMinutes(tabHistory), [tabHistory]);
+  const edits = useMemo(() => reopenEdits(tabHistory, nameOf, extensions), [tabHistory, nameOf, extensions]);
+  const lockFor = (p: PayPeriod) => tabLocks.find((l) => l.periodStart === p.start && l.periodEnd === p.end) ?? null;
   // Periods a reopen can also be applied to: cutoff passed (locked, or already reopened).
   const reopenable: OtherPeriod[] = periods.flatMap((p) => {
     const l = lockFor(p);
@@ -251,12 +326,42 @@ export function PayrollLocksPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleD
           <div className="flex-1 min-w-[14rem]">
             <h1 className="text-2xl font-bold">{sub.title}</h1>
             <p className="text-xs text-muted-foreground mt-0.5">
-              Declare each pay period's payroll cutoff (Central Time). After it passes, nothing in that period can be changed: hours, attendance, includables,
-              reimbursements, custom and tax lines, Done marks, mileage, PTO, rates or paystubs dated in it. Internal Notes stay open.
+              Declare each pay period's payroll cutoff (Central Time), separately for PH, US Office and Technician payroll. After it passes, nothing in that
+              period can be changed for the employees on that payroll: hours, attendance, includables, reimbursements, custom and tax lines, Done marks,
+              mileage, PTO, rates or paystubs dated in it. Internal Notes stay open.
               {!canManage && " Only Admin and SuperAdmin can change cutoffs."}
             </p>
           </div>
         </div>
+
+        <div role="tablist" aria-label="Payroll" className="mt-4 flex flex-wrap gap-1 border-b border-white/10">
+          {PAYROLL_LOCK_GROUPS.map((g) => {
+            const on = g.key === tab;
+            return (
+              <button
+                key={g.key}
+                type="button"
+                role="tab"
+                aria-selected={on}
+                title={g.hint}
+                onClick={() => pickTab(g.key)}
+                className={`-mb-px inline-flex items-center gap-2 border-b-2 px-4 py-2 text-sm font-medium transition-colors ${on ? "border-blue-500 text-white" : "border-transparent text-muted-foreground hover:text-slate-200"}`}
+              >
+                {g.label}
+                {reopenedIn(g.key) && <span className="h-1.5 w-1.5 rounded-full bg-amber-400" title="A period is reopened" />}
+              </button>
+            );
+          })}
+        </div>
+        <p className="mt-2 text-[11px] text-muted-foreground">
+          {PAYROLL_LOCK_GROUPS.find((g) => g.key === tab)?.hint}.
+          {tabPeople.length > 0 && ` ${tabPeople.filter((p) => p.active).length} active employee${tabPeople.filter((p) => p.active).length === 1 ? "" : "s"}.`}
+        </p>
+        {ungrouped && (
+          <p className="mt-2 text-xs text-amber-200 bg-amber-500/10 border border-amber-500/30 rounded-md px-3 py-2">
+            Run migration 0518 in the Supabase SQL Editor to give each payroll its own cutoffs. Until then, a cutoff here applies to all three payrolls.
+          </p>
+        )}
 
         {error && <p className="mt-4 text-sm text-red-300 bg-red-500/10 border border-red-500/30 rounded-md px-3 py-2">{error}</p>}
 
@@ -276,14 +381,20 @@ export function PayrollLocksPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleD
               <tbody>
                 {periods.map((p) => (
                   <PeriodRow
-                    key={p.start}
+                    key={`${tab}:${p.start}`}
                     period={p}
                     lock={lockFor(p)}
+                    groupLabel={tabLabel}
                     now={now}
                     people={people}
+                    employeePeople={tabPeople}
                     nameOf={nameOf}
                     canManage={canManage && !!companyId}
-                    onSet={(iso) => run(() => setPayrollPeriodLock(companyId!, p.start, p.end, iso))}
+                    onSet={(iso, allPayrolls) => run(async () => {
+                      // This tab's payroll first, so a failure on another doesn't hide that this one saved.
+                      const groups = allPayrolls ? [tab, ...PAYROLL_LOCK_GROUPS.map((g) => g.key).filter((g) => g !== tab)] : [tab];
+                      for (const g of groups) await setPayrollPeriodLock(companyId!, p.start, p.end, iso, g);
+                    })}
                     otherPeriods={reopenable.filter((o) => o.start !== p.start)}
                     onReopen={(targets, reason, scope) => run(async () => {
                       // One period at a time, so a failure says which ones already went through.
@@ -309,12 +420,41 @@ export function PayrollLocksPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleD
         )}
 
         <div className="panel mt-6">
-          <h2 className="text-sm font-semibold mb-2">History</h2>
-          {history.length === 0 ? (
-            <p className="text-xs text-muted-foreground">No cutoff changes yet.</p>
+          <div className="flex flex-wrap items-center gap-2 mb-2">
+            <h2 className="text-sm font-semibold mr-2">History · {tabLabel}</h2>
+            <div className="flex flex-wrap gap-1">
+              {HISTORY_RANGES.map((r) => (
+                <button
+                  key={r.key}
+                  type="button"
+                  onClick={() => {
+                    setHistRange(r.key);
+                    // Pick dates starts on today, so one day is a single pick away.
+                    if (r.key === "custom" && !histFrom && !histTo) { setHistFrom(today); setHistTo(today); }
+                  }}
+                  className={`rounded-md border px-2 py-0.5 text-[11px] ${histRange === r.key ? "border-blue-400/50 bg-blue-500/15 text-blue-200" : "border-white/10 text-muted-foreground hover:bg-white/5"}`}
+                >
+                  {r.label}
+                </button>
+              ))}
+            </div>
+            {histRange === "custom" && (
+              <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                <input type="date" value={histFrom} max={today} onChange={(e) => setHistFrom(e.target.value)} aria-label="From" className="glass-input text-xs py-0.5 px-1.5 rounded-md" />
+                to
+                <input type="date" value={histTo} max={today} onChange={(e) => setHistTo(e.target.value)} aria-label="To" className="glass-input text-xs py-0.5 px-1.5 rounded-md" />
+              </div>
+            )}
+            <span className="ml-auto text-[11px] text-muted-foreground">
+              {shownHistory.length} change{shownHistory.length === 1 ? "" : "s"}{histRange === "all" ? "" : " · Central Time days"}
+            </span>
+          </div>
+          {shownHistory.length === 0 ? (
+            <p className="text-xs text-muted-foreground">{tabHistory.length === 0 ? "No cutoff changes yet." : "No cutoff changes in these dates."}</p>
           ) : (
+            <>
             <ul className="divide-y divide-white/5 text-xs">
-              {history.map((h) => {
+              {shownHistory.slice(0, histShown).map((h) => {
                 const isReopen = isReopenEntry(h);
                 const scope = isReopen ? scopeSummary(h.scope, nameOf) : "";
                 const added = extensions.get(h.id);
@@ -329,6 +469,9 @@ export function PayrollLocksPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleD
                       <span className="font-semibold text-slate-200">{ACTION_LABEL[h.action]}</span>
                     )}
                     <span className="text-muted-foreground">{periodText(h.periodStart, h.periodEnd)}</span>
+                    {h.group === null && (
+                      <span className="rounded bg-white/5 px-1.5 text-[10px] text-muted-foreground" title="Logged before each payroll had its own cutoff">All payrolls</span>
+                    )}
                     {isReopen && h.reopenedUntil ? (
                       <span>until {formatCentral(h.reopenedUntil)}{h.reason ? ` · “${h.reason}”` : ""}{scope ? <span className="text-amber-200/90"> · {scope}</span> : null}</span>
                     ) : h.lockAt && h.action !== "removed" && h.action !== "relocked" ? (
@@ -342,6 +485,15 @@ export function PayrollLocksPage({ mod, sub }: { mod: ModuleDef; sub: SubModuleD
                 );
               })}
             </ul>
+            {shownHistory.length > histShown && (
+              <div className="mt-2 flex items-center gap-3 text-[11px] text-muted-foreground">
+                <button type="button" onClick={() => setHistShown((n) => n + HISTORY_PAGE)} className="btn text-xs px-2.5 py-1">
+                  Show {Math.min(HISTORY_PAGE, shownHistory.length - histShown)} more
+                </button>
+                Showing {histShown} of {shownHistory.length}
+              </div>
+            )}
+            </>
           )}
         </div>
       </main>
@@ -359,16 +511,21 @@ const EXTEND_PRESETS = [
 
 type OtherPeriod = { lockId: string; start: string; end: string; running: boolean };
 
-function PeriodRow({ period, lock, now, people, nameOf, canManage, otherPeriods, onSet, onReopen, onExtend, onRelock, onRemove }: {
+function PeriodRow({ period, lock, groupLabel, now, people, employeePeople, nameOf, canManage, otherPeriods, onSet, onReopen, onExtend, onRelock, onRemove }: {
   period: PayPeriod;
   /** Other periods whose cutoff has passed — offered under "Also apply to". */
   otherPeriods: OtherPeriod[];
   lock: PayrollPeriodLock | null;
+  /** "PH Payroll", … — the tab this row is on. */
+  groupLabel: string;
   now: Date;
   people: Person[];
+  /** The employees on this payroll — offered under "Whose payroll". */
+  employeePeople: Person[];
   nameOf: (id: string) => string;
   canManage: boolean;
-  onSet: (iso: string) => Promise<void>;
+  /** `allPayrolls`: set the same cutoff for PH, US Office and Technician. */
+  onSet: (iso: string, allPayrolls: boolean) => Promise<void>;
   /** This row's lock first, then any periods ticked under "Also apply to". */
   onReopen: (targets: { id: string; until: string }[], reason: string, scope: ReopenScope) => Promise<void>;
   onExtend: (id: string, until: string) => Promise<void>;
@@ -377,6 +534,7 @@ function PeriodRow({ period, lock, now, people, nameOf, canManage, otherPeriods,
 }) {
   const state = lockStateOf(lock, now);
   const [cutoff, setCutoff] = useState(lock ? isoToCentralLocal(lock.lockAt) : "");
+  const [allPayrolls, setAllPayrolls] = useState(false);
   const [reopening, setReopening] = useState(false);
   const [until, setUntil] = useState("");
   const [reason, setReason] = useState("");
@@ -475,8 +633,10 @@ function PeriodRow({ period, lock, now, people, nameOf, canManage, otherPeriods,
                 type="button"
                 disabled={busy}
                 onClick={() => {
-                  if (lockingNow && !confirm(`That time has already passed, so ${periodText(period.start, period.end)} locks right away. Continue?`)) return;
-                  void act(() => onSet(centralLocalToISO(cutoff)));
+                  const what = allPayrolls ? "every payroll" : groupLabel;
+                  if (lockingNow && !confirm(`That time has already passed, so ${periodText(period.start, period.end)} locks right away for ${what}. Continue?`)) return;
+                  if (allPayrolls && !lockingNow && !confirm(`Set this cutoff for PH, US Office and Technician payroll? It replaces their own cutoffs (and ends any reopen) for ${periodText(period.start, period.end)}.`)) return;
+                  void act(async () => { await onSet(centralLocalToISO(cutoff), allPayrolls); setAllPayrolls(false); });
                 }}
                 className="btn text-xs px-2.5 py-1 bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-50"
               >
@@ -484,6 +644,12 @@ function PeriodRow({ period, lock, now, people, nameOf, canManage, otherPeriods,
               </button>
             )}
           </div>
+          {canManage && cutoffChanged && (
+            <label className="mt-1 inline-flex items-center gap-1.5 text-[11px] text-muted-foreground cursor-pointer">
+              <input type="checkbox" checked={allPayrolls} onChange={(e) => setAllPayrolls(e.target.checked)} className="accent-blue-500" />
+              Same cutoff for all 3 payrolls
+            </label>
+          )}
           {lock && <p className="mt-0.5 text-[10px] text-muted-foreground">{formatCentral(lock.lockAt)}{lock.updatedByName ? ` · set by ${lock.updatedByName}` : ""}</p>}
         </td>
         <td className="px-4 py-2.5 text-right whitespace-nowrap">
@@ -517,7 +683,7 @@ function PeriodRow({ period, lock, now, people, nameOf, canManage, otherPeriods,
                 type="button"
                 disabled={busy}
                 title="Remove this period's cutoff"
-                onClick={() => { if (confirm(`Remove the cutoff for ${periodText(period.start, period.end)}? The period becomes editable again.`)) void act(() => onRemove(lock.id)); }}
+                onClick={() => { if (confirm(`Remove the ${lock.grouped ? `${groupLabel} ` : ""}cutoff for ${periodText(period.start, period.end)}? The period becomes editable again${lock.grouped ? ` for ${groupLabel}` : ""}.`)) void act(() => onRemove(lock.id)); }}
                 className="text-muted-foreground hover:text-red-300 p-1 disabled:opacity-50"
               >
                 <Trash2 className="h-4 w-4" />
@@ -643,8 +809,8 @@ function PeriodRow({ period, lock, now, people, nameOf, canManage, otherPeriods,
               />
               <PeoplePicker
                 label="Whose payroll"
-                emptyText="All employees"
-                people={people}
+                emptyText={lock.grouped ? `All employees on ${groupLabel}` : "All employees"}
+                people={lock.grouped ? employeePeople : people}
                 allowDeactivated
                 selected={employees}
                 onChange={setEmployees}

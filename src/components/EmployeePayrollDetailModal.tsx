@@ -88,8 +88,8 @@ interface Props {
   workbookAdjustments?: { periodStart: string; periodEnd: string; data: AttendanceAdjustments | undefined };
   /** A technician's Company-mode Hourly + OT split (lib/techOvertimeDisplay.ts) for the payroll period — the Hourly + OT tile shows it, same lines as the Tech Activity Report, while the range shown is that period. */
   hourlyOtSplit?: { periodStart: string; periodEnd: string; display: OvertimeDisplay };
-  /** When set (Office Payroll's per-technician review wizard), a "Next →" button appears in the footer — advances to the Tech Activity Report. Omitted for office employees and other callers. Called with which toggle was active ("company"/"state") and this modal's own State-matched Hourly + OT total (payViewTotals.compliant.total) — the caller persists that choice as this technician's actual Hourly + OT pay for the period (see payroll_hourly_ot_overrides), since this modal is the only place that computes the state-floor comparison. May return a Promise; the Next button disables (see nextBusy) until it resolves. */
-  onNext?: (mode: "company" | "state", stateHourlyOtTotal: number) => void | Promise<void>;
+  /** When set (Office Payroll's per-technician review wizard), a "Next →" button appears in the footer — advances to the Tech Activity Report. Omitted for office employees and other callers. Saves nothing: the Company / State pay mode is set on the Tech Activity Report. */
+  onNext?: () => void | Promise<void>;
   /** True while the caller's onNext is still saving — disables the Next button so a second click can't race the first (e.g. double-submitting the pay-mode override). */
   nextBusy?: boolean;
   /** Office-side counterpart to onNext — an office employee has no Tech Activity Report step to advance to, so this marks them reviewed directly from here instead (same payroll_review_marks row TechActivityReportModal's own onDone writes). Only rendered when onNext is unset, so a technician never sees both. */
@@ -396,9 +396,9 @@ export function EmployeePayrollDetailModal({
   // alternative view, but the legally required number whenever a day's
   // state floor exceeds the company rate. Defaults to Compliant since that's
   // the number that's actually safe to pay. PH has no state-minimum-wage
-  // concept at all, so it's locked to Calculated (company rate) — the
-  // toggle itself is hidden below for isPhPayroll.
-  const [payView, setPayView] = useState<"calculated" | "compliant">(isPhPayroll ? "calculated" : "compliant");
+  // concept at all, so it's Calculated (company rate). No Company / State
+  // toggle here any more: the Tech Activity Report decides the pay mode.
+  const payView: "calculated" | "compliant" = isPhPayroll ? "calculated" : "compliant";
 
   useEffect(() => {
     if (!uid) return;
@@ -1518,26 +1518,6 @@ export function EmployeePayrollDetailModal({
             <div className="bg-slate-800/50 border border-white/10 rounded-lg p-3">
               <div className="flex items-center justify-between gap-2">
                 <p className="text-xs text-slate-400 uppercase">Hourly + OT Pay ({rangeStart} – {rangeEnd})</p>
-                {!isCurrentlyFixed && !isPhPayroll && (
-                  <div className="flex items-center rounded-full bg-slate-900 border border-white/10 p-0.5 text-[10px]">
-                    <button
-                      type="button"
-                      onClick={() => setPayView("calculated")}
-                      title="Company rate as-is, ignoring any state minimum wage floor"
-                      className={`px-2 py-0.5 rounded-full transition ${payView === "calculated" ? "bg-slate-700 text-white" : "text-slate-500 hover:text-slate-300"}`}
-                    >
-                      Company
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setPayView("compliant")}
-                      title="Company rate, matched up to each day's assigned state's minimum wage when it's higher — the number that's actually safe to pay"
-                      className={`px-2 py-0.5 rounded-full transition ${payView === "compliant" ? "bg-emerald-700 text-white" : "text-slate-500 hover:text-slate-300"}`}
-                    >
-                      State
-                    </button>
-                  </div>
-                )}
               </div>
               {otSplit && !isCurrentlyFixed && !mixedFixed && !isPhPayroll ? (
                 <>
@@ -2461,7 +2441,7 @@ export function EmployeePayrollDetailModal({
             <button
               type="button"
               disabled={nextBusy}
-              onClick={() => onNext(payView === "compliant" ? "state" : "company", payViewTotals.compliant.total)}
+              onClick={() => void onNext()}
               className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-semibold transition shrink-0"
             >
               {nextBusy ? "Saving…" : "Next →"}

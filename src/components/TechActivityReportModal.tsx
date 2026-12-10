@@ -71,6 +71,8 @@ interface Props {
   onSetHourlyOtMode?: (mode: "company" | "state", stateTotal: number, regularAmount?: number | null) => void | Promise<void>;
   /** The Regular $ part saved with this technician's State override (migration 0400), or null when not saved yet. */
   stateRegularAmount?: number | null;
+  /** True in a payroll reopen that doesn't include Custom lines (where the pay mode is saved): the State amount isn't saved here, and if it changed since the lock, Done waits with a note. */
+  hourlyOtModeLocked?: boolean;
   hourlyOtModeBusy?: boolean;
   /** True while any of the parent's period-scoped bulk fetches — including
    *  the ones a custom-line/manual-pay/category-override edit here
@@ -151,6 +153,7 @@ export function TechActivityReportModal({
   doneBusy,
   onSetHourlyOtMode,
   stateRegularAmount,
+  hourlyOtModeLocked = false,
   hourlyOtModeBusy,
   periodDataSettling,
   readOnly = false,
@@ -287,6 +290,11 @@ export function TechActivityReportModal({
     (Math.abs(techHourlyPay - stateHourlyOtTotal) > 0.005 ||
       (!regularBackfillTried.current &&
         (stateRegularAmount == null || Math.abs(stateRegularAmount - stateRegularShare) > 0.0005)));
+  // Reopened without Custom lines: the State amount can't be saved. A missing
+  // Regular $ part is skipped (the total paid is the same); a real change in
+  // the State amount holds Done with a note instead of a lock error.
+  const stateChangedWhileLocked = hourlyOtModeLocked && (appliedIsState || stateMatchRequired) &&
+    Math.abs(techHourlyPay - stateHourlyOtTotal) > 0.005;
   const lastStateSaveAttempt = useRef("");
 
   // Automatically select State when a match is due, and keep saved State
@@ -1718,7 +1726,11 @@ export function TechActivityReportModal({
                         <span className="text-slate-400">State</span>
                         <span className={appliedIsState ? "text-emerald-300 font-semibold" : "text-slate-200"}>{fmt(stateHourlyOtTotal)}</span>
                       </div>
-                      {stateMatchRequired && (
+                      {stateChangedWhileLocked && !loadingStateComparison && !periodDataSettling ? (
+                        <p className="text-[10px] text-amber-300 mt-1 pt-1 border-t border-white/10">
+                          State pay changed since the lock ({fmt(techHourlyPay)} saved, now {fmt(stateHourlyOtTotal)}). Reopen Custom lines to update it.
+                        </p>
+                      ) : stateMatchRequired && (
                         <p className="text-[10px] text-amber-300 mt-1 pt-1 border-t border-white/10">
                           State match selected automatically. Selection locked.{stateSavePending ? " Saving…" : ""}
                         </p>
@@ -1968,8 +1980,8 @@ export function TechActivityReportModal({
               <button
                 type="button"
                 onClick={() => { clearPending(); onDone(reviewBreakdown); }}
-                disabled={doneBusy || discarding || hourlyOtModeBusy || loadingStateComparison || periodDataSettling || stateSavePending || needsNote}
-                title={needsNote ? "Changes were made on this report. Add an Internal Note explaining why first." : undefined}
+                disabled={doneBusy || discarding || hourlyOtModeBusy || loadingStateComparison || periodDataSettling || stateSavePending || stateChangedWhileLocked || needsNote}
+                title={stateChangedWhileLocked ? "State pay changed since the lock. Reopen Custom lines to update it first." : needsNote ? "Changes were made on this report. Add an Internal Note explaining why first." : undefined}
                 className="px-4 py-2 rounded-lg bg-green-600 hover:bg-green-700 text-white text-sm font-semibold transition disabled:opacity-50 flex items-center gap-2"
               >
                 {doneBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}

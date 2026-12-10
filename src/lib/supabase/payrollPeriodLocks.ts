@@ -7,8 +7,29 @@
  * and manages the locks themselves.
  */
 import { supabase } from "@/lib/supabase/client";
+import { TECHNICIAN_PAY_ROLES, normalizeRole } from "@/lib/roleLabels";
 
 export const PAYROLL_LOCK_TZ = "America/Chicago";
+
+/**
+ * Each payroll has its own cutoff per period (migration 0518). Order = the
+ * Payroll Locks page's tabs.
+ */
+export const PAYROLL_LOCK_GROUPS = [
+  { key: "ph", label: "PH Payroll", hint: "Everyone assigned to the Philippines branch" },
+  { key: "us_office", label: "US Office Payroll", hint: "US staff who aren't technicians" },
+  { key: "tech", label: "Technician Payroll", hint: "Technicians, Tech Managers, Technical Directors, Branch Managers" },
+] as const;
+export type PayrollLockGroup = (typeof PAYROLL_LOCK_GROUPS)[number]["key"];
+export const payrollLockGroupLabel = (key: string | null | undefined) =>
+  key ? PAYROLL_LOCK_GROUPS.find((g) => g.key === key)?.label ?? key : "All payrolls";
+
+/** Which payroll's lock applies to this employee — same rule as the database's payroll_lock_group. */
+export function payrollLockGroupOf(emp: { assignedBranch?: string | null; role?: string | null }): PayrollLockGroup {
+  if ((emp.assignedBranch ?? "").trim().toLowerCase() === "philippines") return "ph";
+  if (TECHNICIAN_PAY_ROLES.has(normalizeRole(emp.role))) return "tech";
+  return "us_office";
+}
 
 /** What a reopen can be limited to (migration 0485). Order = the form's order. */
 export const PAYROLL_LOCK_AREAS = [
@@ -47,6 +68,10 @@ const scopeOf = (r: ScopeColumns): ReopenScope => ({
 
 export interface PayrollPeriodLock {
   id: string;
+  /** Whose payroll this cutoff is for. Before migration 0518: "tech" (one lock for everyone — see `appliesTo`). */
+  group: PayrollLockGroup;
+  /** False before 0518: the one lock covers every payroll. */
+  grouped: boolean;
   periodStart: string;
   periodEnd: string;
   /** ISO timestamp (UTC). */
@@ -61,6 +86,8 @@ export interface PayrollPeriodLock {
 
 export interface PayrollPeriodLockHistory {
   id: string;
+  /** Null: logged before 0518, when one lock covered every payroll. */
+  group: PayrollLockGroup | null;
   periodStart: string;
   periodEnd: string;
   /** "extended" needs migration 0491; before it, an extension logs as "reopened". */
@@ -75,6 +102,7 @@ export interface PayrollPeriodLockHistory {
 
 type LockRow = {
   id: string;
+  payroll_group?: string | null;
   period_start: string;
   period_end: string;
   lock_at: string;
@@ -84,8 +112,13 @@ type LockRow = {
   updated_at: string;
 } & ScopeColumns;
 
+const asGroup = (g: string | null | undefined): PayrollLockGroup | null =>
+  PAYROLL_LOCK_GROUPS.some((x) => x.key === g) ? (g as PayrollLockGroup) : null;
+
 const fromRow = (r: LockRow): PayrollPeriodLock => ({
   id: r.id,
+  group: asGroup(r.payroll_group) ?? "tech",
+  grouped: asGroup(r.payroll_group) !== null,
   periodStart: r.period_start,
   periodEnd: r.period_end,
   lockAt: r.lock_at,
@@ -111,29 +144,23 @@ export async function getPayrollPeriodLocks(): Promise<PayrollPeriodLock[]> {
   return ((data ?? []) as LockRow[]).map(fromRow);
 }
 
-export async function getPayrollPeriodLock(periodStart: string, periodEnd: string): Promise<PayrollPeriodLock | null> {
-  const { data, error } = await supabase
-    .from("payroll_period_locks")
-    .select(COLUMNS)
-    .eq("period_start", periodStart)
-    .eq("period_end", periodEnd)
-    .maybeSingle();
-  if (error) {
-    if (isMissingTable(error.message)) return null;
-    throw new Error(error.message);
-  }
-  return data ? fromRow(data as LockRow) : null;
-}
+/** The locks that apply to one payroll: its own, plus (before 0518) the one lock for everyone. */
+export const locksForGroup = (locks: PayrollPeriodLock[], group: PayrollLockGroup) =>
+  locks.filter((l) => !l.grouped || l.group === group);
 
-/** Sets (or moves) a period's cutoff. `lockAt` is an ISO timestamp. */
-export async function setPayrollPeriodLock(companyId: string, periodStart: string, periodEnd: string, lockAt: string): Promise<void> {
+/** Sets (or moves) one payroll's cutoff for a period. `lockAt` is an ISO timestamp. */
+export async function setPayrollPeriodLock(companyId: string, periodStart: string, periodEnd: string, lockAt: string, group: PayrollLockGroup): Promise<void> {
   const { error } = await supabase
     .from("payroll_period_locks")
     .upsert(
-      { company_id: companyId, period_start: periodStart, period_end: periodEnd, lock_at: lockAt, reopened_until: null, reopen_reason: null },
-      { onConflict: "company_id,period_start,period_end" },
+      { company_id: companyId, period_start: periodStart, period_end: periodEnd, lock_at: lockAt, reopened_until: null, reopen_reason: null, payroll_group: group },
+      { onConflict: "company_id,period_start,period_end,payroll_group" },
     );
-  if (error) throw new Error(error.message);
+  if (!error) return;
+  if (/payroll_group|no unique or exclusion constraint/i.test(error.message)) {
+    throw new Error("Separate PH / US Office / Technician cutoffs need migration 0518 — run it in the Supabase SQL Editor first.");
+  }
+  throw new Error(error.message);
 }
 
 /**
@@ -187,7 +214,8 @@ export async function deletePayrollPeriodLock(id: string): Promise<void> {
   if (error) throw new Error(error.message);
 }
 
-export async function getPayrollPeriodLockHistory(limit = 100): Promise<PayrollPeriodLockHistory[]> {
+/** Newest first. The page filters by date — older entries are still needed to tell an extension from a new reopen. */
+export async function getPayrollPeriodLockHistory(limit = 2000): Promise<PayrollPeriodLockHistory[]> {
   const { data, error } = await supabase
     .from("payroll_period_lock_history")
     .select("*")
@@ -197,8 +225,9 @@ export async function getPayrollPeriodLockHistory(limit = 100): Promise<PayrollP
     if (isMissingTable(error.message)) return [];
     throw new Error(error.message);
   }
-  return ((data ?? []) as ({ id: string; period_start: string; period_end: string; action: PayrollPeriodLockHistory["action"]; lock_at: string | null; reopened_until: string | null; reason: string | null; by_name: string | null; at: string } & ScopeColumns)[]).map((r) => ({
+  return ((data ?? []) as ({ id: string; payroll_group?: string | null; period_start: string; period_end: string; action: PayrollPeriodLockHistory["action"]; lock_at: string | null; reopened_until: string | null; reason: string | null; by_name: string | null; at: string } & ScopeColumns)[]).map((r) => ({
     id: r.id,
+    group: asGroup(r.payroll_group),
     periodStart: r.period_start,
     periodEnd: r.period_end,
     action: r.action,
@@ -230,18 +259,20 @@ export function lockStateOf(lock: PayrollPeriodLock | null | undefined, now: Dat
 export const isLockedNow = (lock: PayrollPeriodLock | null | undefined, now?: Date) => lockStateOf(lock, now).kind === "locked";
 
 /**
- * Locked for this editor (and employee, when given)? True past the cutoff
- * unless reopened for them. An area-limited reopen counts as open here —
- * the database refuses the areas that aren't reopened, with a message
- * naming the ones that are.
+ * Locked for this editor (and employee / area, when given)? True past the
+ * cutoff unless reopened for them. Without an area, an area-limited reopen
+ * counts as open — the database refuses the areas that aren't reopened, with
+ * a message naming the ones that are. With an area, it's locked unless that
+ * area is reopened too.
  */
-export function isLockedFor(lock: PayrollPeriodLock | null | undefined, who: { editorId: string | null; employeeId?: string | null }, now?: Date): boolean {
+export function isLockedFor(lock: PayrollPeriodLock | null | undefined, who: { editorId: string | null; employeeId?: string | null; area?: PayrollLockArea }, now?: Date): boolean {
   const st = lockStateOf(lock, now);
   if (st.kind === "locked") return true;
   if (st.kind !== "reopened") return false;
-  const { editors, employees } = st.scope;
+  const { areas, editors, employees } = st.scope;
   if (editors.length && !(who.editorId && editors.includes(who.editorId))) return true;
   if (who.employeeId !== undefined && employees.length && !(who.employeeId && employees.includes(who.employeeId))) return true;
+  if (who.area && areas.length && !areas.includes(who.area)) return true;
   return false;
 }
 
