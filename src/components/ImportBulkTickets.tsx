@@ -264,6 +264,7 @@ function SummaryView({ summary, fileName, preview }: { summary: ImportSummary; f
 
       <div className="space-y-2 text-sm">
         <Detail title={would("Not added — number may have been changed by Excel", "Won't be added — number may have been changed by Excel")} items={summary.skippedExcelNumbers} danger />
+        <Detail title="Square Trade numbers with their zeros put back" items={summary.restoredZeros.map((m) => `${m.fileNo} → ${m.ticketNo}`)} />
         <Detail title="Matched to the real ticket (Excel had changed the number)" items={summary.matchedExcelNumbers.map((m) => `${m.fileNo} → ${m.ticketNo}`)} />
         <Detail title={would("Updated", "Will be updated")} items={summary.updated.map((u) => `${u.ticketNo} — ${u.changes.join("; ")}`)} />
         <Detail title="Already in the system, nothing new" items={summary.unchanged} />
