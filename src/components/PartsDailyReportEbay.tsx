@@ -895,7 +895,7 @@ export function PartsDailyReportEbay({ mod, sub }: { mod: ModuleDef; sub: SubMod
     }
     return { stockByPart: listable, allByPart: every };
   }, [stockRows]);
-  // What each listing matches — the same rule a sale uses (0477 / 0480 / 0481).
+  // What each listing matches — the same rule a sale uses (0521: its own branch only).
   const stockIndex = useMemo(() => indexStockForEbay(stockRows ?? []), [stockRows]);
   // Units Listed on eBay per branch + part # (every Listed listing, any date).
   const onEbayByKey = useMemo(() => {
@@ -909,16 +909,15 @@ export function PartsDailyReportEbay({ mod, sub }: { mod: ModuleDef; sub: SubMod
   // …and how many of each Truck Stock row that is (same rule as the Truck Stock page).
   const onEbayByRow = useMemo(() => allocateOnEbay(stockRows ?? [], onEbayByKey), [stockRows, onEbayByKey]);
   /**
-   * The Truck Stock row a listing is for — the same row Sold takes from (0477 /
-   * 0480 / 0481): its branch's row for the part # (or the part # with a
-   * description, "5304531011 HEATER"), else the part's one EBAY row at
-   * another branch (`elsewhere`). null when none.
+   * The Truck Stock row a listing is for — the same row Sold takes from (0521
+   * ebay_truck_stock_row): its branch's row for the part # (or the part # with
+   * a description, "5304531011 HEATER"). Never another branch's row; null when
+   * its branch has none.
    */
-  const stockMatchFor = (l: { branch: string; partNo: string }): (StockMatch & { elsewhere: boolean }) | null => {
+  const stockMatchFor = (l: { branch: string; partNo: string }): StockMatch | null => {
     if (!stockRows) return null;
-    const m = matchListingRows(stockIndex, ebayStockKey(l.branch, l.partNo));
-    const r = m.rows[0];
-    return r ? { id: r.id, branch: r.branch, partNo: r.partNo, quantity: r.quantity, elsewhere: m.elsewhere } : null;
+    const r = matchListingRows(stockIndex, ebayStockKey(l.branch, l.partNo))[0];
+    return r ? { id: r.id, branch: r.branch, partNo: r.partNo, quantity: r.quantity } : null;
   };
   /** Branches that have this part IN STOCK or EBAY (like Truck Stock's Other branches), when the listing's own branch doesn't — "Not at Columbus · at Tallahassee 1, …". */
   const stockElsewhereText = (l: { branch: string; partNo: string }): string => {
@@ -955,7 +954,7 @@ export function PartsDailyReportEbay({ mod, sub }: { mod: ModuleDef; sub: SubMod
   const orderStockCheck = (d: { branch: string; partNo: string; quantity: number }):
     | { kind: "nopart" }
     | { kind: "missing"; elsewhere: string }
-    | { kind: "zero" | "short" | "ok"; row: StockMatch & { elsewhere: boolean }; bin: string }
+    | { kind: "zero" | "short" | "ok"; row: StockMatch; bin: string }
     | null => {
     if (!ebayPartKey(d.partNo)) return { kind: "nopart" };
     if (stockRows === null || stockLoadError) return null;
@@ -1771,7 +1770,7 @@ This order stays ${o.status} and becomes a No listing order${o.status === "Shipp
   // The database takes a sale off Truck Stock (unless "Sold only") and puts
   // it back when the listing leaves Sold — this saves the status and shows
   // what it did.
-  const [soldAsk, setSoldAsk] = useState<{ row: EbayListingRow; match: StockMatch & { elsewhere: boolean } } | null>(null);
+  const [soldAsk, setSoldAsk] = useState<{ row: EbayListingRow; match: StockMatch } | null>(null);
   const changeListingStatus = async (row: EbayListingRow, status: EbayListingStatus, opts: { skipStock?: boolean } = {}) => {
     setSavingRowId(row.id);
     setError(null);
@@ -2793,7 +2792,7 @@ This order stays ${o.status} and becomes a No listing order${o.status === "Shipp
                                 {chk.row.quantity} ON HAND
                               </span>
                               <span className={chk.kind === "ok" ? "text-emerald-200" : "text-amber-200"}>
-                                {chk.row.partNo} at {chk.row.branch}{chk.bin ? ` · bin ${chk.bin}` : ""}{chk.row.elsewhere ? " (that branch's eBay stock)" : ""}
+                                {chk.row.partNo} at {chk.row.branch}{chk.bin ? ` · bin ${chk.bin}` : ""}
                                 {chk.kind === "short" ? ` · only ${chk.row.quantity}, order is ${orderDraft.quantity}` : orderDraft.status === "Shipped" ? " · Shipped takes it off" : ""}
                               </span>
                             </>
@@ -3267,15 +3266,8 @@ This order stays ${o.status} and becomes a No listing order${o.status === "Shipp
                               <span className="text-muted-foreground">…</span>
                             ) : (() => {
                               const m = stockMatchFor(l);
-                              if (m && !m.elsewhere) {
-                                return <span className="text-emerald-300" title={`${m.branch} ${m.partNo} — ${m.quantity} on the Truck Stock row; this listing shows there as On eBay`}>{m.quantity} in stock</span>;
-                              }
                               if (m) {
-                                return (
-                                  <span className="text-emerald-300" title={`No ${l.partNo} row at ${l.branch}; the unit set aside for eBay is ${m.branch}'s EBAY row (${m.quantity}). Selling takes it off there.`}>
-                                    {m.quantity} at {m.branch} <span className="text-muted-foreground">(eBay stock)</span>
-                                  </span>
-                                );
+                                return <span className="text-emerald-300" title={`${m.branch} ${m.partNo} — ${m.quantity} on the Truck Stock row; this listing shows there as On eBay`}>{m.quantity} in stock</span>;
                               }
                               const elsewhere = stockElsewhereText(l);
                               return (
@@ -3956,8 +3948,7 @@ This order stays ${o.status} and becomes a No listing order${o.status === "Shipp
                 <span className="font-mono">{row.partNo}</span> · {row.branch} · Qty {row.quantity}
               </p>
               <p className="mt-3 text-sm text-slate-300">
-                Truck Stock has <span className="font-semibold text-white">{match.quantity}</span> at {match.branch}
-                {match.elsewhere ? ` (its eBay stock — there's no ${row.partNo} row at ${row.branch})` : ""}. Selling takes{" "}
+                Truck Stock has <span className="font-semibold text-white">{match.quantity}</span> at {match.branch}. Selling takes{" "}
                 <span className="font-semibold text-white">{take}</span> off ({match.quantity} → {match.quantity - take}).
               </p>
               <div className="mt-5 flex flex-col gap-2">

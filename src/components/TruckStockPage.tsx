@@ -181,10 +181,18 @@ type StatusTab = (typeof STATUS_TABS)[number];
 // counts with "WB44X48678" (same first-word rule as the eBay matching).
 const stockPartKey = (partNo: string) => ebayPartFirst(partNo) || ebayPartKey(partNo);
 
-/** Per part # across branches: units on the shelf that aren't listed on eBay (IN STOCK + EBAY rows); `ebay` = how many of them are marked EBAY. */
-type PartTotals = { total: number; ebay: number; branches: { branch: string; qty: number; ebay: number }[] };
+/**
+ * Per part # across branches: units on the shelf (IN STOCK + EBAY rows), units
+ * listed on eBay included. `ebay` = how many of them are eBay (marked EBAY or
+ * listed); `listed` = how many are listed on eBay Listings.
+ */
+type PartTotals = { total: number; ebay: number; listed: number; branches: { branch: string; qty: number; ebay: number; listed: number }[] };
 
-/** "Other branches" cell: where else the part is. Green = IN STOCK, purple = marked EBAY (not listed yet). */
+/** Tooltip words for a count's eBay units: "3 eBay (1 listed, 2 marked EBAY, not listed yet)". */
+const ebaySplit = (ebay: number, listed: number) =>
+  listed <= 0 ? `${ebay} marked EBAY (not listed yet)` : listed >= ebay ? `${ebay} listed on eBay` : `${ebay} eBay (${listed} listed, ${ebay - listed} marked EBAY, not listed yet)`;
+
+/** "Other branches" cell: where else the part is. Green = IN STOCK, purple = eBay (marked EBAY or listed). */
 function OtherBranchesChips({ elsewhere }: { elsewhere: PartTotals["branches"] }) {
   if (elsewhere.length === 0) return <span className="text-slate-500">none elsewhere</span>;
   return (
@@ -195,7 +203,7 @@ function OtherBranchesChips({ elsewhere }: { elsewhere: PartTotals["branches"] }
           <span
             key={e.branch}
             className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] ${allEbay ? "border-violet-400/40 bg-violet-500/15 text-violet-200" : "border-emerald-400/30 bg-emerald-500/15 text-emerald-200"}`}
-            title={e.ebay > 0 ? `${e.qty} at ${e.branch}: ${e.qty - e.ebay} IN STOCK, ${e.ebay} marked EBAY (not listed yet)` : `${e.qty} in stock at ${e.branch}`}
+            title={e.ebay > 0 ? `${e.qty} at ${e.branch}: ${e.qty - e.ebay} IN STOCK, ${ebaySplit(e.ebay, e.listed)}` : `${e.qty} in stock at ${e.branch}`}
           >
             {e.branch} · {e.qty}
             {e.ebay > 0 ? <span className="text-[8px] font-semibold uppercase text-violet-300">{allEbay ? "EBAY" : `${e.ebay} EBAY`}</span> : null}
@@ -422,27 +430,31 @@ export function TruckStockPanel() {
   }, [locations, rows, usedRows]);
 
   // Units per part across all branches — drives the "Other branches" chips
-  // and the "Total in stock" column. IN STOCK and EBAY rows count (a part
-  // marked EBAY is still on the shelf; only tickets hold parts back), units
-  // listed on eBay Listings are left out, and sold / used / returned / B2B /
-  // ticket parts don't count. A branch spelled two ways ("Jackson,MS" /
-  // "Jackson, MS") is one branch.
+  // and the "Total in stock" column (display only). IN STOCK and EBAY rows
+  // count, units listed on eBay Listings included: eBay units are still on
+  // the shelf until they sell (a Shipped order takes them off the row). eBay
+  // units = a row marked EBAY, or the listed units of an IN STOCK row. Sold /
+  // used / returned / B2B / ticket parts don't count. A branch spelled two
+  // ways ("Jackson,MS" / "Jackson, MS") is one branch.
   const totalsByPart = useMemo(() => {
     const map = new Map<string, PartTotals>();
     rows.forEach((r) => {
       if (r.status !== "in_stock" && r.status !== "ebay") return;
-      const qty = Math.max(0, r.quantity - (onEbayByRow.get(r.id) ?? 0));
-      const ebay = r.status === "ebay" ? qty : 0;
+      const qty = Math.max(0, r.quantity);
+      const listed = Math.min(qty, onEbayByRow.get(r.id) ?? 0);
+      const ebay = r.status === "ebay" ? qty : listed;
       const key = stockPartKey(r.partNo);
-      if (!map.has(key)) map.set(key, { total: 0, ebay: 0, branches: [] });
+      if (!map.has(key)) map.set(key, { total: 0, ebay: 0, listed: 0, branches: [] });
       const entry = map.get(key)!;
       entry.total += qty;
       entry.ebay += ebay;
+      entry.listed += listed;
       const b = entry.branches.find((x) => normBranch(x.branch) === normBranch(r.branch));
       if (b) {
         b.qty += qty;
         b.ebay += ebay;
-      } else entry.branches.push({ branch: r.branch, qty, ebay });
+        b.listed += listed;
+      } else entry.branches.push({ branch: r.branch, qty, ebay, listed });
     });
     map.forEach((e) => e.branches.sort((a, b) => a.branch.localeCompare(b.branch)));
     return map;
@@ -2211,8 +2223,8 @@ function BranchSectionInner({
                 { h: "On eBay", right: true, title: "Listed on eBay / Qty on this row — e.g. 1/3 = 1 of the 3 is listed (Parts Daily Report eBAY → Listings, status Listed). Still on the shelf, but can't be pulled or transferred." },
                 ...(showAvailable ? [{ h: "Available", right: true, title: "Qty minus the units listed on eBay (Parts Daily Report eBay → Listings)" }] : []),
                 { h: "Status" },
-                { h: "Other branches", title: "Units at other branches (IN STOCK + EBAY, units listed on eBay left out). Green = IN STOCK, purple = marked EBAY." },
-                { h: "Total in stock", right: true, title: "Units across every branch, this one included (IN STOCK + EBAY, units listed on eBay left out). 2/24 = 2 of the 24 are marked EBAY (purple)." },
+                { h: "Other branches", title: "Units at other branches (IN STOCK + eBay, listed units included). Green = IN STOCK, purple = all eBay (marked EBAY or listed)." },
+                { h: "Total in stock", right: true, title: "Units across every branch, this one included (IN STOCK + eBay, listed units included). 2/24 = 2 of the 24 are eBay: marked EBAY or listed (purple)." },
                 { h: "Notes" },
                 { h: "Date Added" },
                 { h: "Aging" },
@@ -2235,7 +2247,7 @@ function BranchSectionInner({
               const totalCell = (
                 <td
                   className="px-3 py-2 text-right font-semibold text-emerald-200"
-                  title={`${totalInStock} across all branches, this one included${totals?.ebay ? ` (${totals.ebay} of them marked EBAY, not listed yet)` : ""}. Units listed on eBay Listings are left out.`}
+                  title={`${totalInStock} across all branches, this one included${totals?.ebay ? `. Of them, ${ebaySplit(totals.ebay, totals.listed)}` : ""}. Listed units count until they sell.`}
                 >
                   {totals?.ebay ? (
                     <>
@@ -2407,7 +2419,7 @@ function BranchSectionInner({
                     {row.status === "ebay" && !(onEbayByRow.get(row.id) ?? 0) ? (
                       <div
                         className="mt-0.5 w-fit whitespace-normal rounded-full border border-amber-400/50 bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-semibold leading-tight text-amber-200"
-                        title="Marked EBAY, but it is not on Parts Daily Report eBay → Listings yet, so it still counts as stock here and in Total in stock. Enter the listing there once it is up (it moves to the eBay tab), or set the Status back to IN STOCK."
+                        title="Marked EBAY, but it is not on Parts Daily Report eBay → Listings yet, so it stays on the Stock tab. Enter the listing there once it is up (it moves to the eBay tab), or set the Status back to IN STOCK."
                       >
                         not listed yet
                       </div>

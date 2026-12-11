@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 vi.mock("./client", () => ({ supabase: {} }));
 
-import { allocateOnEbay, ebayPartFirst, ebayPartKey, ebayStockKey } from "./truckStockEbay";
+import { allocateOnEbay, ebayPartFirst, ebayPartKey, ebayStockKey, onEbayWithoutStock } from "./truckStockEbay";
 
 describe("ebayPartFirst", () => {
   it("takes the part # off the front of a Part # cell", () => {
@@ -57,27 +57,21 @@ describe("allocateOnEbay", () => {
     expect(got.has("y")).toBe(false);
   });
 
-  it("a listing with no row at its branch goes to the part's one EBAY row elsewhere (0480)", () => {
-    // 5304531011 listed under Columbus (Qty 2); the unit for eBay is Chattanooga's EBAY row.
+  it("a listing with no row at its branch never takes another branch's row, even an EBAY one (0521)", () => {
+    // 5304531011 listed under Columbus (Qty 2); Columbus has no row, Chattanooga has an EBAY row.
+    const rows = [row("ch", "Chattanooga", "5304531011", 1, "ebay"), row("ta", "Tallahassee", "5304531011", 1), row("ja", "Jacksonville", "5304531011", 1)];
     const onEbay = new Map([[ebayStockKey("Columbus", "5304531011"), 2]]);
-    const got = allocateOnEbay(
-      [row("ch", "Chattanooga", "5304531011", 1, "ebay"), row("ta", "Tallahassee", "5304531011", 1), row("ja", "Jacksonville", "5304531011", 1)],
-      onEbay,
-    );
-    expect(got.get("ch")).toBe(1);
-    expect(got.has("ta")).toBe(false);
-    expect(got.has("ja")).toBe(false);
+    expect(allocateOnEbay(rows, onEbay).size).toBe(0);
+    expect(onEbayWithoutStock(rows, onEbay).get(ebayStockKey("Columbus", "5304531011"))).toBe(2);
   });
 
-  it("never guesses between two EBAY rows, and a same-branch row still wins", () => {
-    const twoEbay = allocateOnEbay([row("a", "Jackson, MS", "P", 1, "ebay"), row("b", "Chattanooga", "P", 1, "ebay")], new Map([[ebayStockKey("Columbus", "P"), 1]]));
-    expect(twoEbay.size).toBe(0);
-    const own = allocateOnEbay([row("c", "Columbus", "P", 2), row("d", "Chattanooga", "P", 1, "ebay")], new Map([[ebayStockKey("Columbus", "P"), 1]]));
+  it("a same-branch row wins over an EBAY row at another branch", () => {
+    const own = allocateOnEbay([row("c", "Columbus", "P1234", 2), row("d", "Chattanooga", "P1234", 1, "ebay")], new Map([[ebayStockKey("Columbus", "P1234"), 1]]));
     expect(own.get("c")).toBe(1);
     expect(own.has("d")).toBe(false);
   });
 
-  it("matches a part # written with a description at the listing's own branch before any EBAY row elsewhere (0481)", () => {
+  it("matches a part # written with a description at the listing's own branch, never an EBAY row elsewhere (0481)", () => {
     // Columbus lists 5304531011 (Qty 2); Columbus's row is "5304531011 HEATER" (2); Chattanooga has an EBAY row.
     const onEbay = new Map([[ebayStockKey("Columbus", "5304531011 "), 2]]);
     const got = allocateOnEbay(

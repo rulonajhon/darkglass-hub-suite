@@ -54,26 +54,7 @@ export async function getOnEbayCounts(): Promise<Map<string, number>> {
 
 type StockLike = Pick<TruckStockRow, "id" | "branch" | "partNo" | "quantity" | "status"> & { createdAt?: string };
 
-/**
- * The part's one EBAY-status row at any branch (part # key → row), for parts
- * that have exactly one — what a listing falls back to when its own branch
- * has no row for the part (0480: e.g. listed under Columbus, the unit for
- * eBay is Chattanooga's EBAY row). Parts with two or more are left out: no guessing.
- */
-export function singleEbayRowByPart<T extends StockLike>(rows: T[]): Map<string, T> {
-  const seen = new Map<string, T | null>();
-  for (const r of rows) {
-    if (r.status !== "ebay") continue;
-    const pk = ebayPartKey(r.partNo);
-    if (!pk) continue;
-    seen.set(pk, seen.has(pk) ? null : r);
-  }
-  const out = new Map<string, T>();
-  for (const [pk, r] of seen) if (r) out.set(pk, r);
-  return out;
-}
-
-/** Index for matchListingRows: rows by exact branch + part #, by branch + first word, and each part's one EBAY row. */
+/** Index for matchListingRows: rows by exact branch + part #, and by branch + first word. */
 export function indexStockForEbay<T extends StockLike>(rows: T[]) {
   const exact = new Map<string, T[]>();
   const firstWord = new Map<string, T[]>();
@@ -88,7 +69,7 @@ export function indexStockForEbay<T extends StockLike>(rows: T[]) {
     const fw = ebayPartFirst(r.partNo);
     if (b && fw) push(firstWord, `${b}|${fw}`, r);
   }
-  return { exact, firstWord, ebayRow: singleEbayRowByPart(rows) };
+  return { exact, firstWord };
 }
 
 // Same order as the database (0506 ebay_truck_stock_row): a row that still has stock first; then the
@@ -103,19 +84,18 @@ const sameRowOrder = (a: StockLike, b: StockLike) =>
 
 /**
  * The Truck Stock rows a listing (by its ebayStockKey) is for — the same
- * order the database uses (0477 / 0480 / 0481): 1. its branch, same part #;
- * 2. its branch, a Part # that is the listing's part # plus a description
- * ("5304531011 HEATER"); 3. the part's one EBAY row at another branch
- * (`elsewhere`). IN STOCK rows first, then the most units.
+ * order the database uses (0521 ebay_truck_stock_row): 1. its branch, same
+ * part #; 2. its branch, a Part # that is the listing's part # plus a
+ * description ("5304531011 HEATER"). Never another branch's row: no row at
+ * the listing's branch = none. Rows with stock first, then EBAY, IN STOCK,
+ * then the most units.
  */
-export function matchListingRows<T extends StockLike>(index: ReturnType<typeof indexStockForEbay<T>>, listingKey: string): { rows: T[]; elsewhere: boolean } {
-  if (!listingKey) return { rows: [], elsewhere: false };
+export function matchListingRows<T extends StockLike>(index: ReturnType<typeof indexStockForEbay<T>>, listingKey: string): T[] {
+  if (!listingKey) return [];
   const own = index.exact.get(listingKey);
-  if (own?.length) return { rows: [...own].sort(sameRowOrder), elsewhere: false };
+  if (own?.length) return [...own].sort(sameRowOrder);
   const described = index.firstWord.get(listingKey);
-  if (described?.length) return { rows: [...described].sort(sameRowOrder), elsewhere: false };
-  const r = index.ebayRow.get(listingKey.slice(listingKey.indexOf("|") + 1));
-  return r ? { rows: [r], elsewhere: true } : { rows: [], elsewhere: false };
+  return described?.length ? [...described].sort(sameRowOrder) : [];
 }
 
 /**
@@ -143,7 +123,7 @@ function placeOnEbay(rows: StockLike[], onEbay: Map<string, number>): { taken: M
   const index = indexStockForEbay(rows);
   for (const [key, units] of onEbay) {
     let left = units;
-    for (const r of matchListingRows(index, key).rows) {
+    for (const r of matchListingRows(index, key)) {
       if (left <= 0) break;
       const take = Math.min(left, Math.max(0, r.quantity - (out.get(r.id) ?? 0)));
       if (take > 0) out.set(r.id, (out.get(r.id) ?? 0) + take);
