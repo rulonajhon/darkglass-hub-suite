@@ -8,6 +8,7 @@
 import { supabase } from "./client";
 import { createExpense, type ExpenseRow } from "./expenses";
 import { normalizeLocationName } from "@/lib/locations";
+import { asAfterTripKind, type AfterTripKind } from "@/lib/flashTechAfterTrip";
 import { uploadFlashTechTripReceiptFile, deleteAttachmentByUrl } from "@/lib/firebase/storage";
 
 /** Tier Level values — kept identical to Master List's own Current
@@ -114,7 +115,15 @@ export interface FlashTechTrip {
   altHotelAddress: string | null;
   altHotelRate: number | null;
   altHotelConfirmation: string | null;
+  /** What happens on the last day (migration 0519): null = not picked — see lib/flashTechAfterTrip.ts for what shows then. */
+  afterTrip: AfterTripKind | null;
+  /** A transfer's destination branch, when known. */
+  afterTripLocation: string | null;
 }
+
+/** The after_trip columns aren't in the database yet (migration 0519 not run). */
+const isMissingAfterTrip = (message: string) => /after_trip/i.test(message);
+const AFTER_TRIP_NEEDS_MIGRATION = "\"After this trip\" needs migration 0519. Run it in the Supabase SQL Editor first.";
 
 function mapTripRow(row: any): Omit<FlashTechTrip, "hotelExpense" | "transportationExpense"> {
   return {
@@ -158,6 +167,8 @@ function mapTripRow(row: any): Omit<FlashTechTrip, "hotelExpense" | "transportat
     altHotelAddress: row.alt_hotel_address ?? null,
     altHotelRate: row.alt_hotel_rate != null ? Number(row.alt_hotel_rate) : null,
     altHotelConfirmation: row.alt_hotel_confirmation ?? null,
+    afterTrip: asAfterTripKind(row.after_trip),
+    afterTripLocation: row.after_trip_location ?? null,
   };
 }
 
@@ -264,8 +275,8 @@ export async function getActiveFlashTechDestinationsByProfile(): Promise<Map<str
 /** Every Flash Tech trip for the caller's company, with its linked expenses (if any) attached. */
 export async function getCompanyFlashTechTrips(): Promise<FlashTechTrip[]> {
   const tripRows: any[] = [];
-  for (let from = 0; ; from += PAGE_SIZE) {
-    const { data: page, error } = await supabase
+  const loadPage = (from: number, withAfterTrip: boolean) =>
+    supabase
       .from("flash_tech_trips")
       .select(
         "id, technician_profile_id, technician_name, technician_phone, technician_email, origin_location, destination_location, start_date, end_date, notes, car_rental_needed, created_by, created_by_name, created_at, " +
@@ -274,10 +285,18 @@ export async function getCompanyFlashTechTrips(): Promise<FlashTechTrip[]> {
           // status_override (0265): without it mapTripRow never sees a manual
           // status, so a Cancelled trip came back as Upcoming/Open on reload.
           "receipt_paths, trip_type, status, status_override, " +
-          "alt_hotel_requested, alt_lodging_start_date, alt_lodging_end_date, alt_hotel_address, alt_hotel_rate, alt_hotel_confirmation"
+          "alt_hotel_requested, alt_lodging_start_date, alt_lodging_end_date, alt_hotel_address, alt_hotel_rate, alt_hotel_confirmation" +
+          (withAfterTrip ? ", after_trip, after_trip_location" : "")
       )
       .order("start_date", { ascending: true })
       .range(from, from + PAGE_SIZE - 1);
+  let withAfterTrip = true;
+  for (let from = 0; ; from += PAGE_SIZE) {
+    let { data: page, error } = await loadPage(from, withAfterTrip);
+    if (error && withAfterTrip && isMissingAfterTrip(error.message)) {
+      withAfterTrip = false;
+      ({ data: page, error } = await loadPage(from, withAfterTrip));
+    }
     if (error) {
       console.error("getCompanyFlashTechTrips error:", error.message);
       return [];
@@ -353,6 +372,8 @@ export async function createFlashTechTrip(input: {
   vehicleType?: string | null;
   otherExpenses?: number | null;
   tripType?: FlashTechTripType;
+  afterTrip?: AfterTripKind | null;
+  afterTripLocation?: string | null;
 }): Promise<string> {
   const { data, error } = await supabase
     .from("flash_tech_trips")
@@ -383,6 +404,8 @@ export async function createFlashTechTrip(input: {
       vehicle_type: input.vehicleType || null,
       other_expenses: input.otherExpenses ?? null,
       trip_type: input.tripType ?? "Flashtech",
+      // Left out when not picked, so scheduling works before migration 0519 too.
+      ...(input.afterTrip ? { after_trip: input.afterTrip, after_trip_location: input.afterTrip === "transfer" ? input.afterTripLocation || null : null } : {}),
       // Not manually picked — see computeFlashTechTripStatus's doc
       // comment. Written once here purely so the stored column starts
       // out correct too; every read recomputes fresh regardless.
@@ -392,7 +415,7 @@ export async function createFlashTechTrip(input: {
     .single();
   if (error) {
     console.error("createFlashTechTrip error:", error.message);
-    throw new Error(error.message);
+    throw new Error(isMissingAfterTrip(error.message) ? AFTER_TRIP_NEEDS_MIGRATION : error.message);
   }
 
   const tripId = data.id as string;
@@ -542,6 +565,8 @@ export async function updateFlashTechTripTrackerFields(
     altHotelAddress: string | null;
     altHotelRate: number | null;
     altHotelConfirmation: string | null;
+    afterTrip: AfterTripKind | null;
+    afterTripLocation: string | null;
   }>
 ): Promise<void> {
   const payload: Record<string, any> = {};
@@ -570,11 +595,13 @@ export async function updateFlashTechTripTrackerFields(
   if ("altHotelAddress" in fields) payload.alt_hotel_address = fields.altHotelAddress || null;
   if ("altHotelRate" in fields) payload.alt_hotel_rate = fields.altHotelRate;
   if ("altHotelConfirmation" in fields) payload.alt_hotel_confirmation = fields.altHotelConfirmation || null;
+  if ("afterTrip" in fields) payload.after_trip = fields.afterTrip;
+  if ("afterTripLocation" in fields) payload.after_trip_location = fields.afterTripLocation || null;
 
   const { error } = await supabase.from("flash_tech_trips").update(payload).eq("id", id);
   if (error) {
     console.error("updateFlashTechTripTrackerFields error:", error.message);
-    throw new Error(error.message);
+    throw new Error(isMissingAfterTrip(error.message) ? AFTER_TRIP_NEEDS_MIGRATION : error.message);
   }
   if ("hotelRate" in fields || "rentalRate" in fields || "lodgingStartDate" in fields || "rentalStartDate" in fields || "rentalEndDate" in fields) {
     await syncFlashTechTripExpenses(id).catch((err) => console.error("Couldn't update the trip's expense lines:", err));

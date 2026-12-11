@@ -481,6 +481,8 @@ function buildDevTestFlashTechTrip(profileId: string): FlashTechTrip {
     altHotelAddress: null,
     altHotelRate: null,
     altHotelConfirmation: null,
+    afterTrip: null,
+    afterTripLocation: null,
   };
 }
 
