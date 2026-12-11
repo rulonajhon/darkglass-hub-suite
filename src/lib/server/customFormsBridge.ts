@@ -312,6 +312,9 @@ export async function handleCustomFormsRequest(request: Request, env?: Record<st
 
     for (const field of form.fields) {
       if (STRUCTURAL_TYPES.has(field.type)) continue;
+      // "Filled in by: Company" — signed later by the company, not by whoever
+      // has this public link: not asked for here, and ignored if sent.
+      if (field.fillBy === "company") continue;
       if (FILE_BEARING_TYPES.has(field.type)) {
         const file = formData.get(`file_${field.id}`);
         if (file instanceof File && file.size > 0) {

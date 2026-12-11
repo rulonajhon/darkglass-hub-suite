@@ -89,9 +89,12 @@ export function ApplyFormPage({ slug }: Props) {
     if (submissionId) void uploadSubmissionToDriveIfConfigured(form.documentTemplate, form, { id: submissionId, responses: plain as Record<string, CustomFormResponseValue>, submittedAt });
   };
 
+  // A form with its own letterhead is a letter / agreement: shown as the white page it becomes (paper view), like the signed-in fill page.
+  const asLetter = !!form && hasOwnLetterhead(form.fields);
+
   return (
     <div className="min-h-screen flex items-center justify-center p-4 bg-background">
-      <div className="w-full max-w-2xl">
+      <div className={`w-full ${asLetter ? "max-w-4xl" : "max-w-2xl"}`}>
         <div className="flex justify-center mb-4">
           <img src={logo} alt="Admin Hub Solutions" className="h-10 w-auto opacity-80" />
         </div>
@@ -108,10 +111,10 @@ export function ApplyFormPage({ slug }: Props) {
           </div>
         ) : (
           <div className="panel p-5">
-            {!hasOwnLetterhead(form.fields) && <img src={usihsLogo} alt="US In Home Services" className="h-16 w-16 mx-auto mb-3" />}
+            {!asLetter && <img src={usihsLogo} alt="US In Home Services" className="h-16 w-16 mx-auto mb-3" />}
             <h1 className="text-lg font-bold mb-1">{form.title}</h1>
             {form.description && <p className="text-sm text-muted-foreground mb-4">{form.description}</p>}
-            <CustomFormRenderer fields={form.fields} onSubmit={handleSubmit} />
+            <CustomFormRenderer fields={form.fields} onSubmit={handleSubmit} paper={asLetter ? {} : undefined} />
           </div>
         )}
       </div>
