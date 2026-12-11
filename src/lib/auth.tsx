@@ -143,12 +143,6 @@ type AuthState = {
 
 const AuthContext = createContext<AuthState | null>(null);
 
-// Roles allowed to trigger the legacy-user import. Only privileged company
-// roles (they can read the company's Firestore users). Runs once per browser
-// session per company to avoid repeating on every auth state change.
-const MIGRATION_ROLES = new Set(["SUPERADMIN", "ADMIN", "MANAGER", "HR", "HR_MANAGER"]);
-const migrationAttempted = new Set<string>();
-
 // Load this company's Supabase coverage zips into the runtime zip lookup so
 // newly added coverage areas are recognized (the static map is build-time only).
 let zipCoverageLoaded = false;
@@ -251,31 +245,13 @@ async function tryItBypassLogin(email: string, password: string): Promise<{ cust
   }
 }
 
-function maybeAutoMigrateLegacyUsers(role: string, companyId: string) {
-  if (!role || !companyId) return;
-  if (!MIGRATION_ROLES.has(role.toUpperCase())) return;
-  if (migrationAttempted.has(companyId)) return;
-  migrationAttempted.add(companyId);
-
-  // Fire-and-forget: never block login on this.
-  (async () => {
-    try {
-      const { migrateFirestoreUsersToSupabase } = await import("./supabase/users");
-      const result = await migrateFirestoreUsersToSupabase(companyId);
-      if (result.migrated > 0) {
-        devLog(
-          `🔄 Auto-migrated ${result.migrated} legacy user(s) to Supabase ` +
-            `(skipped ${result.skipped}, failed ${result.failed}).`
-        );
-      }
-    } catch (error) {
-      // Don't surface to the user — migration is best-effort background work.
-      console.warn("Auto-migration of legacy users skipped:", error);
-      // Allow a retry on a later login.
-      migrationAttempted.delete(companyId);
-    }
-  })();
-}
+// The automatic Firestore → Supabase user import that used to run here on
+// every Admin / HR / Manager sign-in is gone (12-11): every legacy Firestore
+// user already has a profile. It could only see its own company's profiles, so
+// it kept re-trying the two platform accounts (no company) on every page load,
+// and since 0450 the database refuses one of them (its old Firestore role is
+// Super Admin) — a refused request on every Admin / HR page load.
+// migrateFirestoreUsersToSupabase (supabase/users.ts) is still there to run by hand.
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [email, setEmail] = useState<string | null>(null);
@@ -615,10 +591,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                   } catch {
                     setAllowedLocations(null);
                   }
-                  // Background: import any legacy Firebase-only users for this
-                  // company into Supabase so they can use username login too.
-                  // Idempotent (skips existing) and runs once per session.
-                  maybeAutoMigrateLegacyUsers(sbProfile.role, sbProfile.companyId);
                   // Background: load this company's coverage zips from Supabase
                   // into the runtime zip lookup so newly added areas are
                   // recognized on the create-ticket form.
