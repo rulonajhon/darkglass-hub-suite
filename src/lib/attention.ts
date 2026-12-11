@@ -48,11 +48,13 @@ import { getMyNotifications } from "@/lib/supabase/notifications";
 import { getUnreadCounts } from "@/lib/supabase/messaging";
 import { getCoachingWaitingCount } from "@/lib/supabase/csrCoachingLogs";
 import { getAccountingCoachingWaitingCount } from "@/lib/supabase/accountingCoachingLogs";
+import { getDeptCoachingWaiting } from "@/lib/supabase/deptCoachingLogs";
+import { coachingRank, isCoachingAdmin } from "@/lib/deptCoaching";
 
 /** Corrections allowed per person per month (Exceeded → Time Corrections). */
 export const MAX_CORRECTIONS_PER_MONTH = 2;
 
-export type AttentionKind = "pto" | "sick" | "corrections" | "disputes" | "trainee" | "over-limit" | "attendance-alert" | "coaching" | "accounting-coaching" | "forms-complete" | "wage-adjust" | "notifications" | "messages";
+export type AttentionKind = "pto" | "sick" | "corrections" | "disputes" | "trainee" | "over-limit" | "attendance-alert" | "coaching" | "accounting-coaching" | "hr-coaching" | "tech-coaching" | "forms-complete" | "wage-adjust" | "notifications" | "messages";
 export type AttentionTone = "warn" | "alert" | "info" | "good";
 
 export interface AttentionItem {
@@ -173,7 +175,7 @@ async function compute(who: Who): Promise<Attention> {
 
   // Everything at once — it used to be one request after another (up to ~9 in a row) —
   // and only what the counts need: PENDING PTO, corrections that are pending or from this month.
-  const [profiles, pto, corrections, requests, exemptions, notifications, unread, traineeDays, warningForms, coachingWaiting, accountingCoachingWaiting, finishedAll, toAdjust] = await Promise.all([
+  const [profiles, pto, corrections, requests, exemptions, notifications, unread, traineeDays, warningForms, coachingWaiting, accountingCoachingWaiting, deptCoachingWaiting, finishedAll, toAdjust] = await Promise.all([
     isTeamManager || limitApplies ? getCompanyUsers().catch(() => [] as ProfileRow[]) : none([] as ProfileRow[]),
     wantsPto ? getCompanyPtoRequests({ pendingOnly: true }).catch(() => []) : none([]),
     wantsCorrections ? getCompanyTimecardCorrections({ pendingOrSince: `${month}-01` }).catch(() => []) : none([]),
@@ -185,6 +187,10 @@ async function compute(who: Who): Promise<Attention> {
     limitApplies ? getSignableDocumentsLight("warning_form").catch(() => []) : none([]),
     myId && heldRoles.some((r) => COACHING_ROLES.has(r)) ? getCoachingWaitingCount(myId).catch(() => 0) : none(0),
     myId && heldRoles.some((r) => ACCOUNTING_COACHING_ROLES.has(r)) ? getAccountingCoachingWaitingCount(myId).catch(() => 0) : none(0),
+    // HR's and the technicians' coaching logs (migration 0522).
+    myId && (isCoachingAdmin(role, extra) || coachingRank("hr", role) !== null || coachingRank("tech", role) !== null)
+      ? getDeptCoachingWaiting(myId).catch(() => ({ hr: 0, tech: 0 }))
+      : none({ hr: 0, tech: 0 }),
     // Loaded on demand, like modules.ts above — it pulls in the form registries.
     checklistPage ? import("@/lib/staffFormChecklist").then((m) => m.getStaffWhoFinishedAllForms()).catch(() => []) : none([]),
     wagePage ? import("@/lib/supabase/newPromotions").then((m) => m.countWagesToAdjust()).catch(() => 0) : none(0),
@@ -338,6 +344,23 @@ async function compute(who: Who): Promise<Attention> {
       tone: "warn",
       title: "Accounting → Coaching Log",
       to: accountingCoachingPage,
+    });
+  }
+
+  for (const [dept, kind, page, title] of [
+    ["hr", "hr-coaching", ["hr", "hr-coaching-log"], "HR → Coaching Log"],
+    ["tech", "tech-coaching", ["branch-technician", "tech-coaching-log"], "Branch/Technician → Coaching Log"],
+  ] as [keyof typeof deptCoachingWaiting, AttentionKind, [string, string], string][]) {
+    const waiting = deptCoachingWaiting[dept];
+    if (waiting <= 0) continue;
+    bump(page, waiting);
+    items.push({
+      kind,
+      count: waiting,
+      label: waiting === 1 ? "Coaching log to fill in or sign" : "Coaching logs to fill in or sign",
+      tone: "warn",
+      title,
+      to: page,
     });
   }
 

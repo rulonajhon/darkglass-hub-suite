@@ -102,10 +102,13 @@ export const DASHBOARD_ROLE_GATES: Record<string, string[]> = {
   // chain. Same audience shape as attendance-monitoring above.
   "absent-list": ["ADMIN", "HR", "FINANCE", "TECHNICAL_ASSISTANT_DIRECTOR", ...ATTENDANCE_MANAGER_TIER_ROLES_ARRAY],
   "live-chat-support": ["ADMIN", "BIZOPS_MANAGER", "BIZOPS_SENIOR_MANAGER", "BIZOPS_TEAM_LEADER", "BIZOPS_ASSOCIATE", "CSR_AGENT", "CSR_TEAM_LEADER", "CSR_MANAGER"],
-  // CSR Coaching Log (migration 0356): agents only ever see their own logs (RLS).
-  "coaching-log": ["ADMIN", "CSR_MANAGER", "CSR_TEAM_LEADER", "CSR_AGENT", "HR", "SENIOR_MANAGER"],
-  // Accounting Coaching Log (migration 0433): plain Accounting staff only ever see their own logs (RLS).
-  "accounting-coaching-log": ["ADMIN", "FINANCE", "HR", "SENIOR_MANAGER"],
+  // CSR Coaching Log (migration 0356): agents only ever see their own logs (RLS). Not HR (0522).
+  "coaching-log": ["ADMIN", "CSR_MANAGER", "CSR_TEAM_LEADER", "CSR_AGENT", "SENIOR_MANAGER"],
+  // Accounting Coaching Log (migration 0433): plain Accounting staff only ever see their own logs (RLS). Not HR (0522).
+  "accounting-coaching-log": ["ADMIN", "FINANCE", "SENIOR_MANAGER"],
+  // HR's and the technicians' Coaching Logs (migration 0522): who sees which log is by the ladder in lib/deptCoaching.ts (RLS).
+  "hr-coaching-log": ["ADMIN", "HR"],
+  "tech-coaching-log": ["ADMIN", "TECHNICIAN", "TECHNICIAN_MANAGER", "BRANCH_MANAGER", "SENIOR_BRANCH_MANAGER", "TECHNICAL_ASSISTANT_DIRECTOR", "TECHNICAL_DIRECTOR"],
   // Tech Damages (migration 0440): Finance / Admin write, HR reads (RLS too).
   "tech-damages": ["ADMIN", "FINANCE", "HR"],
   // Daily Mileage (migration 0451): Finance / Admin read and write (RLS too).

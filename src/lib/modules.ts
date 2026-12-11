@@ -512,6 +512,16 @@ const hrMod: ModuleDef = {
       count: 0,
       seed: () => ({}),
     },
+    // HR's own Coaching Log (DeptCoachingLogPage, migration 0522). Own slug, like
+    // Accounting's — role gates are keyed by slug alone.
+    {
+      slug: "hr-coaching-log",
+      title: "Coaching Log",
+      description: "HR coaching sessions: the coach and the person coached each fill in their part, then both sign.",
+      custom: "hr-coaching-log" as any,
+      fields: [],
+      seed: () => ({}),
+    },
     // Same page as Accounting → Incentives — HR submits a technician's
     // 6-month incentives here, Accounting approves them there.
     {
@@ -2178,6 +2188,15 @@ const branchTechMod: ModuleDef = {
       title: "Tech Guides",
       description: "Repair guides by appliance — shown as Tech Tips inside tickets.",
       custom: "tech-guides" as any,
+      fields: [],
+      seed: () => ({}),
+    },
+    // Technicians' and their managers' Coaching Log (DeptCoachingLogPage, migration 0522); also in the mobile app.
+    {
+      slug: "tech-coaching-log",
+      title: "Coaching Log",
+      description: "Coaching sessions for technicians and their managers: each fills in their part, then both sign.",
+      custom: "tech-coaching-log" as any,
       fields: [],
       seed: () => ({}),
     },

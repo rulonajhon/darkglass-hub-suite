@@ -61,6 +61,8 @@ export function resolveSubmoduleAllowedRoles(moduleSlug: string, subSlug: string
  */
 export const BORROWED_DEFAULT_GATES: Record<string, { moduleSlug: string; subSlug: string }> = {
   "report:report-ltp-report": { moduleSlug: "csr", subSlug: "ltp-report" },
+  // Branch/Technician has no default gates of its own (dashboardAccess.ts has this one): HR, Accounting and others can open the module, not this page.
+  "branch-technician:tech-coaching-log": { moduleSlug: "dashboard", subSlug: "tech-coaching-log" },
 };
 
 /**

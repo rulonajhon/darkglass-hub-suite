@@ -72,12 +72,12 @@ describe("the Coaching Log tile", () => {
   it("links messages to the Accounting page", () => {
     expect(accountingCoachingLogPath("abc")).toBe(`/m/${accounting.slug}/${tile.slug}?log=abc`);
   });
-  it("opens for Accounting, Admin and up, and the read-only roles", () => {
-    for (const role of ["FINANCE", "ACCOUNTING_MANAGER", "ADMIN", "SUPERADMIN", "HR", "SENIOR_MANAGER"]) expect(can(role)).toBe(true);
+  it("opens for Accounting, Admin and up, and Senior Managers", () => {
+    for (const role of ["FINANCE", "ACCOUNTING_MANAGER", "ADMIN", "SUPERADMIN", "SENIOR_MANAGER"]) expect(can(role)).toBe(true);
     expect(can("TECHNICIAN", ["FINANCE"])).toBe(true);
   });
   it("stays shut for everyone else, CSR included", () => {
-    for (const role of ["CSR_AGENT", "CSR_TEAM_LEADER", "CSR_MANAGER", "TECHNICIAN", "PARTS", "MANAGER", "TRIAGE_USER"]) expect(can(role)).toBe(false);
+    for (const role of ["CSR_AGENT", "CSR_TEAM_LEADER", "CSR_MANAGER", "TECHNICIAN", "PARTS", "MANAGER", "TRIAGE_USER", "HR", "HR_MANAGER"]) expect(can(role)).toBe(false);
   });
   it("doesn't let Accounting into CSR's log", () => {
     expect(canAccessSubmodule("FINANCE", [], "csr", csrTile)).toBe(false);

@@ -6,7 +6,7 @@ import { isClockInCodeRequired } from "@/lib/supabase/clockInCodes";
 import { getTrainingDates } from "@/lib/supabase/trainingDates";
 import { runTour } from "@/lib/tours/runTour";
 import { MOBILE_TOURS, MOBILE_TOUR_CATEGORIES, type MobileTour } from "@/lib/tours/mobileTours";
-import { Fragment, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { Fragment, Suspense, lazy, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useAuth } from "@/lib/auth";
 import { MyStandingCard, FixTimeOutBanner } from "@/components/mobile/MyStandingCard";
@@ -59,6 +59,8 @@ import { getTechPayrollBreakdown, type TechPayrollBreakdown } from "@/lib/supaba
 import { getCompanyMapProvider, type MapProvider } from "@/lib/supabase/companySettings";
 import { loadGoogleMapsScript, getLeaflet, makeGeocoder, geocodeAddress, haversineMiles, routeGeoapify, metersToMiles, formatDuration, attachLeafletResizeFix, createBadgeDivIcon, OSM_TILE_URL, OSM_ATTRIBUTION, ON_SITE_CHECKIN_RADIUS_MILES, ON_SITE_CHECKIN_ACCURACY_SLACK_CAP_MILES, ON_SITE_CHECKIN_MANUAL_OVERRIDE_MAX_MILES, ON_SITE_CHECKIN_GEOFENCE_ENABLED, getOfficeCoordinates } from "@/lib/mapEngine";
 import { getCompanyFlashTechTrips, type FlashTechTrip } from "@/lib/supabase/flashTechTrips";
+import { coachingRank, type CoachingDept } from "@/lib/deptCoaching";
+import { parseDeptCoachingLink } from "@/lib/supabase/deptCoachingLogs";
 import type * as Leaflet from "leaflet";
 import {
   getDmMessages,
@@ -225,6 +227,7 @@ type View =
   | "notifications"
   | "announcements"
   | "branchreport"
+  | "coachinglog"
   | "guides";
 type DetailTab = "general" | "tracking" | "tips" | "parts" | "billing";
 
@@ -256,6 +259,7 @@ const MOBILE_REPAIR_STATUSES = [
 
 // Roles that see their OWN tickets directly (skip the technician roster).
 const SELF_ROLES = new Set(["TECHNICIAN"]);
+const CoachingLogBoard = lazy(() => import("@/components/DeptCoachingLogPage").then((m) => ({ default: m.CoachingLogBoard })));
 
 // Same name/alias variants myTickets' own tolerant client-side filter
 // checks a ticket's `technician` field against (full name, last-name-only,
@@ -620,6 +624,8 @@ export function MobileTechApp() {
   const [selectedTech, setSelectedTech] = useState<string | null>(
     _persisted.selectedTech ?? null,
   );
+  // The Coaching Log view: whose department, and the log a notification pointed at.
+  const [coachingLink, setCoachingLink] = useState<{ dept: CoachingDept; logId: string | null }>({ dept: "tech", logId: null });
   const [view, setView] = useState<View>(() => {
     const stored = _persisted.view;
     const known: View[] = [
@@ -1480,7 +1486,8 @@ export function MobileTechApp() {
         effectiveView === "correction" ||
         effectiveView === "notifications" ||
         effectiveView === "announcements" ||
-        effectiveView === "branchreport"
+        effectiveView === "branchreport" ||
+        effectiveView === "coachinglog"
       ? "home" // Home's own quick-action tiles reach all of these sub-pages
       : "tickets"; // tickets, roster, detail, parts all highlight Tickets
 
@@ -1503,6 +1510,8 @@ export function MobileTechApp() {
   // nothing left to open.
   const handleNotificationLink = (linkTo: string) => {
     const lower = linkTo.toLowerCase();
+    const coaching = parseDeptCoachingLink(linkTo);
+    if (coaching) { setCoachingLink(coaching); setView("coachinglog"); return; }
     if (lower.includes("traineedecision")) { window.dispatchEvent(new Event(TRAINEE_DECISION_OPEN_EVENT)); return; }
     if (lower.includes("it-tickets") || lower.includes("itsupport")) { setView("itsupport"); return; }
     if (lower.includes("pto-management")) { setView("timeoff"); return; }
@@ -1768,6 +1777,16 @@ export function MobileTechApp() {
 
         {effectiveView === "meetings" && <MobileMeetingsView />}
 
+        {effectiveView === "coachinglog" && (
+          <div className="mtech-scroll">
+            <div className="p-3">
+              <Suspense fallback={null}>
+                <CoachingLogBoard dept={coachingLink.dept} linkedLogId={coachingLink.logId} compact />
+              </Suspense>
+            </div>
+          </div>
+        )}
+
         {effectiveView === "notifications" && (
           <div className="mtech-scroll">
             <div className="mtech-payroll-heading">
@@ -1805,6 +1824,7 @@ export function MobileTechApp() {
             onOpenPayrollDispute={() => { setPayrollDisputePrefill(null); setView("payrolldispute"); }}
             onOpenTimeOff={() => setView("timeoff")}
             onOpenExpenses={() => setView("expenses")}
+            onOpenCoachingLog={() => { setCoachingLink({ dept: "tech", logId: null }); setView("coachinglog"); }}
             onOpenTicketTimeDispute={() => setView("tickettimedispute")}
             onOpenCorrection={() => { setCorrectionPrefillDate(null); setView("correction"); }}
             onFixTimeOut={(date) => { setCorrectionPrefillDate(date); setView("correction"); }}
@@ -6265,6 +6285,7 @@ function MobileHomeView({
   onOpenPayrollDispute,
   onOpenTimeOff,
   onOpenExpenses,
+  onOpenCoachingLog,
   onOpenTicketTimeDispute,
   onOpenCorrection,
   onFixTimeOut,
@@ -6303,6 +6324,7 @@ function MobileHomeView({
   onOpenPayrollDispute: () => void;
   onOpenTimeOff: () => void;
   onOpenExpenses: () => void;
+  onOpenCoachingLog: () => void;
   onOpenTicketTimeDispute: () => void;
   onOpenCorrection: () => void;
   /** Open Time Correction pre-filled with this date (missed Time Out banner). */
@@ -6655,6 +6677,11 @@ function MobileHomeView({
       key: "ticketattendance", label: "Ticket Attendance",
       description: "Who checked into their scheduled tickets today",
       onClick: onOpenTicketAttendance, show: true,
+    },
+    {
+      key: "coachinglog", label: "Coaching Log",
+      description: "Coaching sessions to fill in and sign",
+      onClick: onOpenCoachingLog, show: !viewingReportName && coachingRank("tech", role) !== null,
     },
     {
       key: "branchreport", label: "Daily Report",

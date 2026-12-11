@@ -22,7 +22,7 @@ export const CHANNEL_LABEL: Record<NotifChannel, string> = {
   alert: "Needs-attention card",
 };
 
-export type NotifModule = "HR" | "Attendance" | "Accounting" | "CSR" | "IT / Admin" | "Parts" | "Tickets" | "Messaging" | "System" | "Flash Tech";
+export type NotifModule = "HR" | "Attendance" | "Accounting" | "CSR" | "IT / Admin" | "Parts" | "Tickets" | "Messaging" | "System" | "Flash Tech" | "Technician";
 
 /** Known problems with an event (from the audit). */
 export type NotifIssue = "firebase-hr-only" | "hard-coded-names" | "email-sent-only" | "dm-not-bell" | "not-logged";
@@ -124,6 +124,8 @@ export const NOTIFICATION_REGISTRY: NotificationEvent[] = [
   { key: "accounting.photos_hold", name: "Ticket photos missing — mileage on hold", module: "Accounting", trigger: "Accounting holds mileage until photos are uploaded", channels: ["in_app"], recipients: "The technician", source: "AccountingDashboard.tsx", match: { body: /still needs photos uploaded|on hold — please update/i } },
   { key: "accounting.payroll_hold", name: "Ticket put on / taken off payroll hold", module: "Accounting", trigger: "Accounting toggles a payroll hold", channels: ["in_app"], recipients: "The technician", source: "AccountingDashboard.tsx", match: { body: /(put on|taken off) hold for payroll/i } },
   { key: "accounting.payroll_note", name: "Payroll note", module: "Accounting", trigger: "Accounting adds a note on Payroll History", channels: ["in_app"], recipients: "The employee", source: "PayrollHistoryTab.tsx", match: { link: /employee-self-service\?tab=payroll/ } },
+  { key: "hr.coaching_log", name: "HR coaching log", module: "HR", trigger: "A coaching log is sent or signed", channels: ["dm", "in_app"], recipients: "The person coached / the coach", source: "lib/supabase/deptCoachingLogs.ts", match: { link: /\/hr-coaching-log\?/ } },
+  { key: "tech.coaching_log", name: "Technician coaching log", module: "Technician", trigger: "A coaching log is sent or signed", channels: ["dm", "in_app"], recipients: "The person coached / the coach", source: "lib/supabase/deptCoachingLogs.ts", match: { link: /\/tech-coaching-log\?/ } },
   { key: "accounting.coaching_log", name: "Accounting coaching log", module: "Accounting", trigger: "A coaching log is sent", channels: ["dm"], recipients: "The employee", source: "lib/supabase/accountingCoachingLogs.ts", issues: ["dm-not-bell"] },
 
   // ---------------- CSR ----------------
@@ -173,6 +175,7 @@ export const NOTIFICATION_REGISTRY: NotificationEvent[] = [
   { key: "alert.over_limit", name: "People over the correction limit", module: "Attendance", trigger: "Counted on Home", channels: ["alert"], recipients: "Managers / HR", source: "lib/attention.ts", issues: ["not-logged"] },
   { key: "alert.coaching", name: "Coaching logs", module: "CSR", trigger: "Counted on Home", channels: ["alert"], recipients: "Agents / coaches", source: "lib/attention.ts", issues: ["not-logged"] },
   { key: "alert.accounting_coaching", name: "Accounting coaching logs", module: "Accounting", trigger: "Counted on Home", channels: ["alert"], recipients: "Accounting staff", source: "lib/attention.ts", issues: ["not-logged"] },
+  { key: "alert.dept_coaching", name: "HR / technician coaching logs", module: "HR", trigger: "Counted on Home", channels: ["alert"], recipients: "The person coached / the coach", source: "lib/attention.ts", issues: ["not-logged"] },
   { key: "alert.forms_complete", name: "Forms complete", module: "HR", trigger: "Counted on Home", channels: ["alert"], recipients: "HR", source: "lib/attention.ts", issues: ["not-logged"] },
   { key: "alert.wage_adjust", name: "Wage adjustments", module: "Accounting", trigger: "Counted on Home", channels: ["alert"], recipients: "Accounting", source: "lib/attention.ts", issues: ["not-logged"] },
   { key: "alert.parts_done", name: "Parts updated — click DONE", module: "Parts", trigger: "Counted on Home", channels: ["alert"], recipients: "Parts staff", source: "home/HomeToday.tsx", issues: ["not-logged"] },

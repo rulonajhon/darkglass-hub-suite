@@ -10,8 +10,8 @@
  *     filled), then whoever created the log. Both signed = locked.
  *
  * Accounting has no team leaders, so there's no team
- * scoping like CSR has: Admin and up see and manage everything, HR and Senior
- * Managers read everything, and the person coached sees only their own logs.
+ * scoping like CSR has: Admin and up see and manage everything, Senior Managers
+ * read everything, and the person coached sees only their own logs.
  * Delete is a soft delete (restorable) and every create / edit / send / sign /
  * delete / restore shows on the History tab. All of these rules are enforced
  * by the table's triggers and RLS too — this page only mirrors them so people
@@ -54,7 +54,7 @@ import {
 interface Props { mod: ModuleDef; sub: SubModuleDef; }
 
 const WRITE_ROLES = ["ADMIN", "SUPERADMIN", "SUPERSUPERADMIN"];
-const READ_ALL_ROLES = [...WRITE_ROLES, "HR", "SENIOR_MANAGER"];
+const READ_ALL_ROLES = [...WRITE_ROLES, "SENIOR_MANAGER"];
 // Who can be coached — picked by role, primary or extra.
 const COACHABLE_ROLES = new Set(["FINANCE", "ACCOUNTING_MANAGER"]);
 

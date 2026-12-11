@@ -10,7 +10,7 @@
  *     filled), then whoever created the log. Both signed = locked.
  *
  * CSR Manager / Admin / Super Admin see and manage everything (and are the
- * only ones who can coach a TL); HR and Senior Managers read everything; a
+ * only ones who can coach a TL); Senior Managers read everything; a
  * TL sees and manages only their own team's agents' logs (migration 0357);
  * the person coached sees only their own logs. Delete is a soft delete (restorable) and every create /
  * edit / sign / delete / restore shows on the History tab. All of these
@@ -55,7 +55,7 @@ import {
 interface Props { mod: ModuleDef; sub: SubModuleDef; }
 
 const WRITE_ROLES = ["ADMIN", "SUPERADMIN", "CSR_MANAGER", "CSR_TEAM_LEADER"];
-const READ_ALL_ROLES = [...WRITE_ROLES, "HR", "SENIOR_MANAGER"];
+const READ_ALL_ROLES = [...WRITE_ROLES, "SENIOR_MANAGER"];
 // Can coach anyone (agents and TLs) and sees every log. A TL only coaches the
 // agents on their own CSR team and only sees those logs (migration 0357).
 const MANAGER_ROLES = ["ADMIN", "SUPERADMIN", "CSR_MANAGER"];

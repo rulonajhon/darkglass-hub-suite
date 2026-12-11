@@ -26,6 +26,8 @@ const ICONS: Record<AttentionKind | "parts-done", ReactNode> = {
   "attendance-alert": <CalendarX />,
   coaching: <ClipboardCheck />,
   "accounting-coaching": <ClipboardCheck />,
+  "hr-coaching": <ClipboardCheck />,
+  "tech-coaching": <ClipboardCheck />,
   "forms-complete": <BadgeCheck />,
   "wage-adjust": <TrendingUp />,
   notifications: <Bell />,

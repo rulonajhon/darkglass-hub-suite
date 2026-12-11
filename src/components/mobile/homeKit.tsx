@@ -175,6 +175,7 @@ const SHORTCUT_ICON: Record<string, ReactNode> = {
   timecard: <CalendarDays />,
   ticketattendance: <TicketCheck />,
   branchreport: <FileBarChart />,
+  coachinglog: <ClipboardCheck />,
 };
 
 /** Round shortcut button with its title underneath. */
