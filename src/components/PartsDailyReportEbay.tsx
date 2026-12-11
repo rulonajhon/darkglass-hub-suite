@@ -194,6 +194,22 @@ function daysAgoIso(n: number) {
   d.setDate(d.getDate() - n);
   return localISODate(d);
 }
+/** Last day shown for a month ("2026-12"): today while it's this month, else the month's last day. */
+function monthEndIso(ym: string): string {
+  const today = todayIso();
+  if (today.slice(0, 7) === ym) return today;
+  const [y, m] = ym.split("-").map(Number);
+  return localISODate(new Date(y, m, 0));
+}
+/** Chrome only opens a date / month field's calendar from its small icon —
+ *  this opens it from a click anywhere on the field (no-op where unsupported). */
+const openNativePicker = (e: { currentTarget: HTMLInputElement }) => {
+  try {
+    (e.currentTarget as HTMLInputElement & { showPicker?: () => void }).showPicker?.();
+  } catch {
+    /* not allowed here — the icon still works */
+  }
+};
 
 type Tab = "orders" | "listings" | "summary" | "assignments";
 
@@ -433,8 +449,19 @@ export function PartsDailyReportEbay({ mod, sub }: { mod: ModuleDef; sub: SubMod
   const goBack = useSmartBack(() => navigate({ to: "/m/$module", params: { module: "parts" } }));
 
   const [tab, setTab] = useState<Tab>("summary");
-  const [startDate, setStartDate] = useState(daysAgoIso(6));
+  // Opens on this month (1st → today); the Month picker fills Start / End Date.
+  const [startDate, setStartDate] = useState(() => `${todayIso().slice(0, 7)}-01`);
   const [endDate, setEndDate] = useState(todayIso());
+  /** The month Start / End cover exactly (1st → month end, or → today this month), else "" (custom dates). */
+  const pickedMonth = useMemo(() => {
+    const m = /^(\d{4}-\d{2})-01$/.exec(startDate);
+    return m && endDate === monthEndIso(m[1]) ? m[1] : "";
+  }, [startDate, endDate]);
+  const pickMonth = (ym: string) => {
+    if (!/^\d{4}-\d{2}$/.test(ym)) return;
+    setStartDate(`${ym}-01`);
+    setEndDate(monthEndIso(ym));
+  };
   const [branchFilter, setBranchFilter] = useState<string[]>([]);
   const [branchFilterOpen, setBranchFilterOpen] = useState(false);
   const [branchFilterPos, setBranchFilterPos] = useState<{ top: number; left: number; width: number } | null>(null);
@@ -893,9 +920,9 @@ export function PartsDailyReportEbay({ mod, sub }: { mod: ModuleDef; sub: SubMod
     const r = m.rows[0];
     return r ? { id: r.id, branch: r.branch, partNo: r.partNo, quantity: r.quantity, elsewhere: m.elsewhere } : null;
   };
-  /** Branches that have this part in stock, when the listing's own branch doesn't — "Not at Columbus · at Tallahassee 1, …". */
+  /** Branches that have this part IN STOCK or EBAY (like Truck Stock's Other branches), when the listing's own branch doesn't — "Not at Columbus · at Tallahassee 1, …". */
   const stockElsewhereText = (l: { branch: string; partNo: string }): string => {
-    const rows = (allByPart.get(ebayPartKey(l.partNo)) ?? []).filter((r) => r.quantity > 0 && branchMatchKey(r.branch) !== branchMatchKey(l.branch));
+    const rows = (stockByPart.get(ebayPartKey(l.partNo)) ?? []).filter((r) => r.quantity > 0 && branchMatchKey(r.branch) !== branchMatchKey(l.branch));
     return rows.map((r) => `${r.branch} ${r.quantity}${r.status === "in_stock" ? "" : ` (${r.status.toUpperCase()})`}`).join(", ");
   };
   /** Each branch's in-stock / eBay units of this part #, with what's already listed taken out — most available first. */
@@ -1053,7 +1080,7 @@ export function PartsDailyReportEbay({ mod, sub }: { mod: ModuleDef; sub: SubMod
         `Changing this Shipped order to ${next} takes its sale out of Sales and puts all ${o.quantity} back on Truck Stock (even a defective part).\n\nChange it anyway?`
     );
   const orderSourceLabel = (o: EbayOrderRow) =>
-    isReturnOrder(o) ? (o.returnOf ? "Return of an order" : "Independent return") : orderFromListing(o) ? "From listing" : "Independent";
+    isReturnOrder(o) ? (o.returnOf ? "Return of an order" : "Return, no order") : orderFromListing(o) ? "From listing" : "No listing";
   // The Listings table: search hits (any date) or the range, then the Status chips.
   const listingRowsBeforeStatus = useMemo(
     () => newestAddedFirst(byBranch(listingSearchOn ? listingResults ?? [] : listings)),
@@ -1074,7 +1101,10 @@ export function PartsDailyReportEbay({ mod, sub }: { mod: ModuleDef; sub: SubMod
     return () => { alive = false; };
   }, [startDate, endDate, listings]);
   const soldListings = useMemo(() => (branchFilter.length === 0 ? soldInRange : soldInRange.filter((l) => branchFilter.includes(l.branch))).length, [soldInRange, branchFilter]);
-  const activeListings = useMemo(() => (branchFilter.length === 0 ? allActiveListings : allActiveListings.filter((l) => branchFilter.includes(l.branch))).length, [allActiveListings, branchFilter]);
+  const activeListingRows = useMemo(() => (branchFilter.length === 0 ? allActiveListings : allActiveListings.filter((l) => branchFilter.includes(l.branch))), [allActiveListings, branchFilter]);
+  const activeListings = activeListingRows.length;
+  // Units on those listings — what Truck Stock's "On eBay" card counts.
+  const activeListingUnits = useMemo(() => activeListingRows.reduce((n, l) => n + Math.max(0, l.quantity || 0), 0), [activeListingRows]);
 
   const statusBreakdown = useMemo(() => {
     const map = new Map<string, number>();
@@ -1333,6 +1363,33 @@ export function PartsDailyReportEbay({ mod, sub }: { mod: ModuleDef; sub: SubMod
       setError(`Fill in the missing info: ${orderMissingLabels.join(", ")}.`);
       return;
     }
+    // Same Order ID + same Part # already in Orders (Shipped / Pending) — e.g.
+    // added from Truck Stock's Mark as Sold on eBay. Adding it again would take
+    // the part off Truck Stock twice and count the earnings twice, so ask.
+    // (One eBay order with different parts is fine: different Part #.)
+    if (!choice && (orderDraft.status === "Shipped" || orderDraft.status === "Pending") && orderDraft.orderExtId.trim()) {
+      const partOf = (p: string) => ebayPartFirst(p) || ebayPartKey(p);
+      let same: EbayOrderRow[] = [];
+      setAddingOrder(true);
+      try {
+        same = (await findOrdersByOrderId(orderDraft.orderExtId, ["Shipped", "Pending"])).filter((o) => partOf(o.partNo) === partOf(orderDraft.partNo));
+      } catch (err) {
+        console.warn("Couldn't check whether this order is already in Orders:", err);
+      } finally {
+        setAddingOrder(false);
+      }
+      if (same.length > 0) {
+        const o = same[0];
+        const more = same.length > 1 ? `\n(+${same.length - 1} more like it)` : "";
+        if (!confirm(`This order is already in Orders:
+
+Order ${parseEbayOrderRef(o.orderExtId).display || o.orderExtId} · ${o.partNo} · Qty ${o.quantity} · ${o.status} · ${o.orderDate} · ${o.branch}${more}
+
+Adding it again takes the part off Truck Stock again and counts the earnings twice.
+
+Add it anyway? Only if it's really a second sale of this part on the same order.`)) return;
+      }
+    }
     // Only a Shipped (or Pending, to be Shipped) order can sell a listing —
     // a Cancelled / Returned / Refunded order never asks.
     if (!choice && !soldFromListing && (orderDraft.status === "Shipped" || orderDraft.status === "Pending")) {
@@ -1471,10 +1528,10 @@ Check the part # and branch. Save anyway?`)) return;
           branch: created.branch,
           orderDate: created.orderDate,
           earnings: created.orderEarnings,
-          listing: listing ? `${listing.branch} ${listing.partNo} listed ${listing.listedDate}` : choice?.noListing ? "independent sale (listing kept Listed)" : "none",
+          listing: listing ? `${listing.branch} ${listing.partNo} listed ${listing.listedDate}` : choice?.noListing ? "no-listing sale (listing kept Listed)" : "none",
           ...(returnOf
             ? { returnOf: `order ${parseEbayOrderRef(returnOf.orderExtId).display || returnOf.id} (${returnOf.partNo}, shipped ${returnOf.orderDate})`, backOnTruckStock: created.returnRestockedQty ?? 0 }
-            : choice?.independentReturn ? { returnOf: "independent return" } : {}),
+            : choice?.independentReturn ? { returnOf: "return, no order" } : {}),
         },
       });
       loadRowActivity();
@@ -1607,7 +1664,7 @@ Check the part # and branch. Save anyway?`)) return;
 
 ${what} goes back to Listed${linked && linked.stockTaken > 0 ? ` and its ${linked.stockTaken} goes back on Truck Stock` : ""}.
 
-This order stays ${o.status} and becomes Independent${o.status === "Shipped" ? ` — its Qty ${o.quantity} comes straight off ${o.branch}'s Truck Stock instead` : ""}.`)) return;
+This order stays ${o.status} and becomes a No listing order${o.status === "Shipped" ? ` — its Qty ${o.quantity} comes straight off ${o.branch}'s Truck Stock instead` : ""}.`)) return;
     setSavingRowId(o.id);
     setError(null);
     try {
@@ -1620,7 +1677,7 @@ This order stays ${o.status} and becomes Independent${o.status === "Shipped" ? `
         targetType: EBAY_ACTIVITY_TARGET_TYPE,
         targetId: o.id,
         targetLabel: `${o.branch} — ${o.partNo || o.orderExtId || o.id} (Source)`,
-        details: { from: "From listing", to: "Independent (reverted to listing)", ...(linked ? { listing: `${linked.branch} listed ${linked.listedDate}` } : {}) },
+        details: { from: "From listing", to: "No listing (reverted to listing)", ...(linked ? { listing: `${linked.branch} listed ${linked.listedDate}` } : {}) },
       });
       loadRowActivity();
     } catch (err) {
@@ -2294,12 +2351,23 @@ This order stays ${o.status} and becomes Independent${o.status === "Shipped" ? `
         <div className="panel mb-4 border-l-4 border-l-blue-500/70">
           <div className="flex flex-wrap items-end gap-3">
             <div className="flex flex-col gap-1">
+              <label className="text-xs font-semibold text-muted-foreground uppercase tracking-wide">Month</label>
+              <input
+                type="month"
+                value={pickedMonth}
+                onChange={(e) => pickMonth(e.target.value)}
+                onClick={openNativePicker}
+                title={pickedMonth ? "Shows this whole month (to today for this month). Change Start / End Date for other dates." : "Custom dates set on the right. Pick a month to show a whole month again."}
+                className="glass-input text-sm py-1.5 px-2 rounded-md"
+              />
+            </div>
+            <div className="flex flex-col gap-1">
               <label className="text-xs font-semibold text-muted-foreground uppercase tracking-wide">Start Date</label>
-              <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} className="glass-input text-sm py-1.5 px-2 rounded-md" />
+              <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} onClick={openNativePicker} className="glass-input text-sm py-1.5 px-2 rounded-md" />
             </div>
             <div className="flex flex-col gap-1">
               <label className="text-xs font-semibold text-muted-foreground uppercase tracking-wide">End Date</label>
-              <input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} className="glass-input text-sm py-1.5 px-2 rounded-md" />
+              <input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} onClick={openNativePicker} className="glass-input text-sm py-1.5 px-2 rounded-md" />
             </div>
             <div className="flex flex-col gap-1 min-w-[220px]">
               <label className="text-xs font-semibold text-muted-foreground uppercase tracking-wide">Branch</label>
@@ -2375,7 +2443,7 @@ This order stays ${o.status} and becomes Independent${o.status === "Shipped" ? `
               </button>
               <button type="button" onClick={() => { setListingStatusFilter("Listed"); setTab("listings"); }} title="Open the Listings tab (Listed)" className="panel border-l-4 border-l-cyan-500 bg-cyan-500/5 flex items-center gap-3 text-left transition hover:bg-cyan-500/10">
                 <div className="rounded-full bg-cyan-500/15 p-2"><Tag className="h-4 w-4 text-cyan-400" /></div>
-                <div><div className="text-xs text-muted-foreground uppercase tracking-wide mb-0.5">Active Listings</div><div className="text-2xl font-bold text-cyan-400">{activeListings}</div><div className="text-[11px] text-muted-foreground">Listed right now (any date)</div></div>
+                <div><div className="text-xs text-muted-foreground uppercase tracking-wide mb-0.5">Active Listings</div><div className="text-2xl font-bold text-cyan-400" title="Listings, not units — one listing can have several units">{activeListings}</div><div className="text-[11px] text-muted-foreground">{activeListingUnits} {activeListingUnits === 1 ? "unit" : "units"} · Listed right now (any date)</div></div>
               </button>
               <button type="button" onClick={() => { setListingStatusFilter("Sold"); setTab("listings"); }} title="Open the Listings tab (Sold)" className="panel border-l-4 border-l-purple-500 bg-purple-500/5 flex items-center gap-3 text-left transition hover:bg-purple-500/10">
                 <div className="rounded-full bg-purple-500/15 p-2"><CheckCircle2 className="h-4 w-4 text-purple-400" /></div>
@@ -2852,7 +2920,7 @@ This order stays ${o.status} and becomes Independent${o.status === "Shipped" ? `
                               const chip = "rounded-full border px-2 py-0.5 text-[10px] font-semibold";
                               if (isReturnOrder(o)) {
                                 if (!o.returnOf) {
-                                  return <span className={`${chip} border-slate-500/40 bg-slate-500/10 text-slate-300`} title="Not linked to an order">Independent return</span>;
+                                  return <span className={`${chip} border-slate-500/40 bg-slate-500/10 text-slate-300`} title="Not linked to an order">Return, no order</span>;
                                 }
                                 const orig = returnLinks.originals.get(o.returnOf);
                                 const origId = orig ? parseEbayOrderRef(orig.orderExtId).display || "(no order ID)" : "an order";
@@ -2891,7 +2959,7 @@ This order stays ${o.status} and becomes Independent${o.status === "Shipped" ? `
                                 return (
                                   <span className="inline-flex items-center gap-1.5">
                                     <span className={`${chip} border-slate-500/40 bg-slate-500/10 text-slate-300`} title="Not tied to a listing — a Shipped order takes its Qty straight off Truck Stock">
-                                      Independent
+                                      No listing
                                     </span>
                                     {retChip}
                                   </span>
@@ -2911,7 +2979,7 @@ This order stays ${o.status} and becomes Independent${o.status === "Shipped" ? `
                                     onClick={() => void revertOrderToListing(o)}
                                     disabled={savingRowId === o.id}
                                     className="rounded border border-white/15 px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-white/10 hover:text-white disabled:opacity-50"
-                                    title="The listing goes back to Listed; this order stays and becomes Independent (its Qty comes straight off Truck Stock)"
+                                    title="The listing goes back to Listed; this order stays and becomes No listing (its Qty comes straight off Truck Stock)"
                                   >
                                     Revert to listing
                                   </button>
@@ -3176,8 +3244,17 @@ This order stays ${o.status} and becomes Independent${o.status === "Shipped" ? `
                           <td className="px-2 py-2 whitespace-nowrap">
                             {l.status === "Sold" ? (
                               l.stockTaken > 0 ? (
-                                <span className="text-violet-300" title={`Taken off Truck Stock when marked Sold${l.soldOrderId ? " (matched to a Shipped order)" : ""}. Undo puts it back.`}>
-                                  −{l.stockTaken} taken off{l.soldOrderId ? " · by order" : ""}
+                                // "3/3 shipped": all of this listing's units sold — through a Shipped order on Orders, or marked Sold here.
+                                <span
+                                  className="inline-flex flex-col leading-tight text-violet-300"
+                                  title={`${l.quantity} of ${l.quantity} sold${l.soldOrderId ? " through a Shipped order on the Orders tab" : " (marked Sold here)"}. ${l.stockTaken} came off Truck Stock (${l.branch} ${l.partNo}). Undo puts ${l.stockTaken === 1 ? "it" : "them"} back.`}
+                                >
+                                  <span className="font-semibold">
+                                    {l.quantity}/{l.quantity} {l.soldOrderId ? "shipped" : "sold"}
+                                  </span>
+                                  {l.stockTaken < l.quantity ? (
+                                    <span className="text-[10px] text-amber-300">only {l.stockTaken} came off Truck Stock</span>
+                                  ) : null}
                                 </span>
                               ) : l.stockSkip ? (
                                 <span className="text-muted-foreground" title="Marked Sold only — Truck Stock was left as it was">Sold only</span>
@@ -3736,7 +3813,7 @@ This order stays ${o.status} and becomes Independent${o.status === "Shipped" ? `
                 className="btn text-sm"
                 title="Not for any of these orders: it's just listed in Orders, nothing is linked and Truck Stock doesn't change"
               >
-                No, independent return
+                No, not tied to an order
               </button>
             </div>
           </div>

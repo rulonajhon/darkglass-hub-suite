@@ -124,8 +124,22 @@ export function matchListingRows<T extends StockLike>(index: ReturnType<typeof i
  * is taken off — and never more than a row holds.
  */
 export function allocateOnEbay(rows: StockLike[], onEbay: Map<string, number>): Map<string, number> {
+  return placeOnEbay(rows, onEbay).taken;
+}
+
+/**
+ * Listed units no Truck Stock row could take (ebayStockKey → units): no row
+ * for the part at that branch (the eBay page's "Not in Truck Stock" / "Not at
+ * <branch>"), or more listed than the row holds.
+ */
+export function onEbayWithoutStock(rows: StockLike[], onEbay: Map<string, number>): Map<string, number> {
+  return placeOnEbay(rows, onEbay).left;
+}
+
+function placeOnEbay(rows: StockLike[], onEbay: Map<string, number>): { taken: Map<string, number>; left: Map<string, number> } {
   const out = new Map<string, number>();
-  if (onEbay.size === 0) return out;
+  const rest = new Map<string, number>();
+  if (onEbay.size === 0) return { taken: out, left: rest };
   const index = indexStockForEbay(rows);
   for (const [key, units] of onEbay) {
     let left = units;
@@ -135,8 +149,9 @@ export function allocateOnEbay(rows: StockLike[], onEbay: Map<string, number>): 
       if (take > 0) out.set(r.id, (out.get(r.id) ?? 0) + take);
       left -= take;
     }
+    if (left > 0) rest.set(key, left);
   }
-  return out;
+  return { taken: out, left: rest };
 }
 
 /** The rows with Quantity cut to what's available (on eBay taken out); rows left with 0 are dropped. */

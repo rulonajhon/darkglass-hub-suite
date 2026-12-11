@@ -59,6 +59,24 @@ export interface MarconePartsOrderModalProps {
 /** Default email on every Marcone / Encompass order form. */
 const DEFAULT_ORDER_EMAIL = "logistics@usinhomeservices.com";
 
+/** Full US state name (or a code already) → 2-letter code; anything else is left as typed. */
+const STATE_CODES: Record<string, string> = {
+  ALABAMA: "AL", ALASKA: "AK", ARIZONA: "AZ", ARKANSAS: "AR", CALIFORNIA: "CA", COLORADO: "CO",
+  CONNECTICUT: "CT", DELAWARE: "DE", "DISTRICT OF COLUMBIA": "DC", FLORIDA: "FL", GEORGIA: "GA",
+  HAWAII: "HI", IDAHO: "ID", ILLINOIS: "IL", INDIANA: "IN", IOWA: "IA", KANSAS: "KS", KENTUCKY: "KY",
+  LOUISIANA: "LA", MAINE: "ME", MARYLAND: "MD", MASSACHUSETTS: "MA", MICHIGAN: "MI", MINNESOTA: "MN",
+  MISSISSIPPI: "MS", MISSOURI: "MO", MONTANA: "MT", NEBRASKA: "NE", NEVADA: "NV", "NEW HAMPSHIRE": "NH",
+  "NEW JERSEY": "NJ", "NEW MEXICO": "NM", "NEW YORK": "NY", "NORTH CAROLINA": "NC", "NORTH DAKOTA": "ND",
+  OHIO: "OH", OKLAHOMA: "OK", OREGON: "OR", PENNSYLVANIA: "PA", "RHODE ISLAND": "RI",
+  "SOUTH CAROLINA": "SC", "SOUTH DAKOTA": "SD", TENNESSEE: "TN", TEXAS: "TX", UTAH: "UT",
+  VERMONT: "VT", VIRGINIA: "VA", WASHINGTON: "WA", "WEST VIRGINIA": "WV", WISCONSIN: "WI", WYOMING: "WY",
+};
+function toStateCode(raw: string): string {
+  const s = (raw || "").trim().toUpperCase().replace(/\s+/g, " ");
+  if (s.length === 2) return s;
+  return STATE_CODES[s] ?? (raw || "").trim();
+}
+
 type BrandChoice = { code: string; name?: string; totalAvailable: number };
 
 const SHIP_METHODS = [
@@ -239,7 +257,7 @@ export function MarconePartsOrderModal({
       if (!customerShipTo) return;
       setBeforeCustomer({ shipTo, addressId: selectedAddressId });
       // Keep the order email (logistics by default) — only the recipient and where it goes change.
-      setShipTo((prev) => ({ ...customerShipTo, email: prev.email || DEFAULT_ORDER_EMAIL }));
+      setShipTo((prev) => ({ ...customerShipTo, state: toStateCode(customerShipTo.state), email: prev.email || DEFAULT_ORDER_EMAIL }));
       setSelectedAddressId("");
     } else if (beforeCustomer) {
       setShipTo((prev) => ({ ...beforeCustomer.shipTo, email: prev.email || beforeCustomer.shipTo.email }));

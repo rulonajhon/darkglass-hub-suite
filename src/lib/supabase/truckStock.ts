@@ -162,6 +162,13 @@ export async function getTruckStock(): Promise<TruckStockRow[]> {
 }
 
 /** Insert (no uuid id) or update (uuid id) a single row; returns the saved row. */
+/** One row as it is now — e.g. after the database changed its Status (eBay listing). */
+export async function getTruckStockRowById(id: string): Promise<TruckStockRow | null> {
+  const { data, error } = await supabase.from("truck_stock").select("*").eq("id", id).maybeSingle();
+  if (error) throw new Error(error.message);
+  return data ? fromDb(data) : null;
+}
+
 export async function upsertTruckStockRow(row: TruckStockRow): Promise<TruckStockRow> {
   const payload = toDb(row);
   const isUuid = /^[0-9a-f-]{36}$/i.test(row.id);
@@ -995,9 +1002,22 @@ export type TruckStockStatusLine = {
   ebayStatus: string;
   /** The eBay order's Earnings ($), null when not an eBay line. */
   ebayEarnings: number | null;
+  /** The eBay order's Order Date (YYYY-MM-DD) — null when not an eBay line. */
+  ebayOrderDate: string | null;
+  /** The eBay order's Qty — null when not an eBay line. */
+  ebayOrderQty: number | null;
+  /** Sold through an eBay listing: the units that listing took off Truck Stock (0 = none); null when the order sold no listing. */
+  ebayListingTook: number | null;
+  /** Sold another way: the Amount ($) typed on Mark as Sold (migration 0520), null when none. */
+  saleAmount: number | null;
+  /** Sold another way: the Order ID typed on Mark as Sold (migration 0520), "" when none. */
+  orderRef: string;
 };
 
-export type NewTruckStockStatusLine = Pick<TruckStockStatusLine, "truckStockId" | "kind" | "branch" | "partNo" | "quantity" | "returnType" | "description" | "storageLocation" | "notes">;
+export type NewTruckStockStatusLine = Pick<TruckStockStatusLine, "truckStockId" | "kind" | "branch" | "partNo" | "quantity" | "returnType" | "description" | "storageLocation" | "notes"> & {
+  saleAmount?: number | null;
+  orderRef?: string;
+};
 
 function statusLineFromDb(r: any): TruckStockStatusLine {
   return {
@@ -1019,6 +1039,11 @@ function statusLineFromDb(r: any): TruckStockStatusLine {
     ebayTookStock: !!r.ebay_took_stock,
     ebayStatus: "",
     ebayEarnings: null,
+    ebayOrderDate: null,
+    ebayOrderQty: null,
+    ebayListingTook: null,
+    saleAmount: r.sale_amount !== null && r.sale_amount !== undefined ? Number(r.sale_amount) : null,
+    orderRef: r.order_ref ?? "",
   };
 }
 
@@ -1052,17 +1077,34 @@ async function withEbayOrderAdders(lines: TruckStockStatusLine[]): Promise<Truck
   const changed = new Map<string, string>();
   const statusOf = new Map<string, string>();
   const earningsOf = new Map<string, number>();
+  const dateOf = new Map<string, string>();
+  const qtyOf = new Map<string, number>();
+  const listingTookOf = new Map<string, number>();
   try {
     for (let i = 0; i < allIds.length; i += 100) {
-      const { data, error } = await supabase.from("ebay_orders").select("id, status, order_earnings").in("id", allIds.slice(i, i + 100));
+      const { data, error } = await supabase.from("ebay_orders").select("id, status, order_earnings, order_date, quantity").in("id", allIds.slice(i, i + 100));
       if (error) break;
-      for (const r of (data ?? []) as { id: string; status: string | null; order_earnings: number | string | null }[]) {
+      for (const r of (data ?? []) as { id: string; status: string | null; order_earnings: number | string | null; order_date: string | null; quantity: number | string | null }[]) {
         statusOf.set(r.id, r.status ?? "");
+        if (r.order_date) dateOf.set(r.id, String(r.order_date).slice(0, 10));
+        if (r.quantity !== null && r.quantity !== undefined) qtyOf.set(r.id, Number(r.quantity));
         if (r.order_earnings !== null && r.order_earnings !== undefined) earningsOf.set(r.id, Number(r.order_earnings));
       }
     }
   } catch {
     /* status column just stays blank */
+  }
+  try {
+    // Orders that sold an eBay listing: that listing took the stock (0477), not the order.
+    for (let i = 0; i < allIds.length; i += 100) {
+      const { data, error } = await supabase.from("ebay_listings").select("sold_order_id, stock_taken").eq("status", "Sold").in("sold_order_id", allIds.slice(i, i + 100));
+      if (error) break;
+      for (const r of (data ?? []) as { sold_order_id: string | null; stock_taken: number | string | null }[]) {
+        if (r.sold_order_id) listingTookOf.set(r.sold_order_id, (listingTookOf.get(r.sold_order_id) ?? 0) + (Number(r.stock_taken) || 0));
+      }
+    }
+  } catch {
+    /* the Type tag falls back to the old wording */
   }
   try {
     for (let i = 0; i < ids.length; i += 100) {
@@ -1087,15 +1129,20 @@ async function withEbayOrderAdders(lines: TruckStockStatusLine[]): Promise<Truck
   return lines.map((l) => {
     if (!l.ebayOrderId) return l;
     const name = l.createdByName || added.get(l.ebayOrderId) || changed.get(l.ebayOrderId) || "";
-    return { ...l, createdByName: name, ebayStatus: statusOf.get(l.ebayOrderId) ?? "", ebayEarnings: earningsOf.get(l.ebayOrderId) ?? null };
+    return { ...l, createdByName: name, ebayStatus: statusOf.get(l.ebayOrderId) ?? "", ebayEarnings: earningsOf.get(l.ebayOrderId) ?? null, ebayOrderDate: dateOf.get(l.ebayOrderId) ?? null, ebayOrderQty: qtyOf.get(l.ebayOrderId) ?? null, ebayListingTook: listingTookOf.get(l.ebayOrderId) ?? null };
   });
 }
 
 /** Put units on the Sold / B2B / Return list (the caller takes them off the stock row). */
 export async function addTruckStockStatusLine(m: NewTruckStockStatusLine): Promise<TruckStockStatusLine> {
+  // Amount / Order ID only when given, so B2B / Return lines don't need migration 0520.
+  const sale: Record<string, unknown> = {};
+  if (m.saleAmount !== null && m.saleAmount !== undefined) sale.sale_amount = m.saleAmount;
+  if (m.orderRef?.trim()) sale.order_ref = m.orderRef.trim();
   const { data, error } = await supabase
     .from("truck_stock_status_lines")
     .insert({
+      ...sale,
       truck_stock_id: m.truckStockId && /^[0-9a-f-]{36}$/i.test(m.truckStockId) ? m.truckStockId : null,
       kind: m.kind,
       branch: m.branch.trim(),
@@ -1108,7 +1155,12 @@ export async function addTruckStockStatusLine(m: NewTruckStockStatusLine): Promi
     })
     .select("*")
     .single();
-  if (error) throw new Error(error.message);
+  if (error) {
+    if (/sale_amount|order_ref/.test(error.message || "")) {
+      throw new Error("Run migration 0520_truck_stock_sold_amount.sql in Supabase first (it saves the Amount and Order ID of a part sold another way).");
+    }
+    throw new Error(error.message);
+  }
   return statusLineFromDb(data);
 }
 

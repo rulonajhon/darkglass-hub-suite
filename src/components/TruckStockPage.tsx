@@ -24,6 +24,7 @@ import { isAdminOrAboveHolder, normalizeRole, ROLE_LABELS } from "@/lib/roleLabe
 import { logModuleActivity } from "@/lib/supabase/moduleActivityLog";
 import {
   getTruckStock,
+  getTruckStockRowById,
   upsertTruckStockRow,
   deleteTruckStockRow,
   deleteTruckStockRows,
@@ -67,11 +68,15 @@ import {
   type TruckStockUsedRow,
 } from "@/lib/supabase/truckStock";
 import { TRUCK_STOCK_BRANDS, TRUCK_STOCK_DESCRIPTIONS, TRUCK_STOCK_STATUSES, truckStockBrandValue, truckStockDescriptionOption, truckStockStatusOption, type TruckStockOption } from "@/lib/truckStockOptions";
-import { allocateOnEbay, getOnEbayCounts } from "@/lib/supabase/truckStockEbay";
+import { allocateOnEbay, ebayPartFirst, ebayPartKey, getOnEbayCounts, onEbayWithoutStock } from "@/lib/supabase/truckStockEbay";
 import { createTruckStockTransferRequest } from "@/lib/supabase/truckStockTransfers";
 import { notifyPartsManagerOfMissing, notifyPartsManagerOfTransferRequest } from "@/lib/truckStockNotify";
 import { getLocations, type LocationRow } from "@/lib/supabase/locationManagement";
 import { normBranch } from "@/lib/approvalDirectory";
+import { branchMatchKey } from "@/lib/branchName";
+import { todayISO } from "@/lib/localDate";
+import { logActivity } from "@/lib/supabase/hrActivityLog";
+import { createEbayListing, createEbayOrder, EBAY_SALES_ACCOUNTS, findOrdersByOrderId, getEbayAccounts, getEbayBranchCents, type EbayBranchCent } from "@/lib/supabase/partDailyReportEbay";
 import { getPartTransactionsByPartNo, type PartUsageRow } from "@/lib/supabase/tickets";
 import { exportToCSV } from "@/lib/csvExport";
 import {
@@ -171,6 +176,36 @@ const emptyDraft = (): TruckStockRow => ({
 /** Tabs that are the Stock table filtered to one status (same rows, same editing). */
 const STATUS_TABS = ["sold", "ebay", "b2b", "return"] as const;
 type StatusTab = (typeof STATUS_TABS)[number];
+// One key per part # for the "Other branches" / "Total in stock" columns:
+// the part # is the Part No's first word, so "WB44X48678 HIDDEN BAKE ELEMENT"
+// counts with "WB44X48678" (same first-word rule as the eBay matching).
+const stockPartKey = (partNo: string) => ebayPartFirst(partNo) || ebayPartKey(partNo);
+
+/** Per part # across branches: units on the shelf that aren't listed on eBay (IN STOCK + EBAY rows); `ebay` = how many of them are marked EBAY. */
+type PartTotals = { total: number; ebay: number; branches: { branch: string; qty: number; ebay: number }[] };
+
+/** "Other branches" cell: where else the part is. Green = IN STOCK, purple = marked EBAY (not listed yet). */
+function OtherBranchesChips({ elsewhere }: { elsewhere: PartTotals["branches"] }) {
+  if (elsewhere.length === 0) return <span className="text-slate-500">none elsewhere</span>;
+  return (
+    <div className="flex flex-wrap gap-1">
+      {elsewhere.map((e) => {
+        const allEbay = e.ebay >= e.qty;
+        return (
+          <span
+            key={e.branch}
+            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] ${allEbay ? "border-violet-400/40 bg-violet-500/15 text-violet-200" : "border-emerald-400/30 bg-emerald-500/15 text-emerald-200"}`}
+            title={e.ebay > 0 ? `${e.qty} at ${e.branch}: ${e.qty - e.ebay} IN STOCK, ${e.ebay} marked EBAY (not listed yet)` : `${e.qty} in stock at ${e.branch}`}
+          >
+            {e.branch} · {e.qty}
+            {e.ebay > 0 ? <span className="text-[8px] font-semibold uppercase text-violet-300">{allEbay ? "EBAY" : `${e.ebay} EBAY`}</span> : null}
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
 const isStatusTab = (v: string): v is StatusTab => (STATUS_TABS as readonly string[]).includes(v);
 const STATUS_TAB_LABEL: Record<StatusTab, string> = { sold: "Sold", ebay: "eBay", b2b: "B2B", return: "Return" };
 /** Statuses that ask "how many" and keep those units on their own list (migration 0501). eBay stays whole-row. */
@@ -202,6 +237,8 @@ export function TruckStockPanel() {
   const [statusLinesError, setStatusLinesError] = useState<string | null>(null);
   // Status set to Ticket / Used / Missing on save: how many, ticket # / reason, note.
   const [moveAsk, setMoveAsk] = useState<"ticket" | "used" | "missing" | TruckStockStatusLineKind | null>(null);
+  // Status changed to EBAY: ask to list it on eBay (EbayListDialog).
+  const [ebayAsk, setEbayAsk] = useState(false);
   // A "marked MISSING" bell links here with ?tab=truck-stock&view=missing.
   const linkedView = ((useSearch({ strict: false }) as { view?: string }) ?? {}).view;
   useEffect(() => {
@@ -337,6 +374,18 @@ export function TruckStockPanel() {
       .catch((err) => console.warn("Couldn't load eBay listings for Truck Stock:", err));
   }, []);
   const onEbayByRow = useMemo(() => allocateOnEbay(rows, onEbayCounts), [rows, onEbayCounts]);
+  // Branches that sell on eBay = the eBay page's branch list (Assignments tab,
+  // branch cents). null = not loaded (or the list is empty): flag nothing.
+  const [ebayBranchKeys, setEbayBranchKeys] = useState<Set<string> | null>(null);
+  useEffect(() => {
+    let alive = true;
+    getEbayBranchCents()
+      .then((c) => { if (alive && c.length > 0) setEbayBranchKeys(new Set(c.map((x) => branchMatchKey(x.branch)))); })
+      .catch((err) => console.warn("Couldn't load the eBay branch list:", err));
+    return () => { alive = false; };
+  }, []);
+  // Listed units with no Truck Stock row behind them (branch|part → units).
+  const onEbayNoStock = useMemo(() => onEbayWithoutStock(rows, onEbayCounts), [rows, onEbayCounts]);
   const availableOf = (r: TruckStockRow) => r.quantity - (onEbayByRow.get(r.id) ?? 0);
   // What the transfer form may send: on-eBay units held back.
   const transferRows = useMemo(
@@ -372,23 +421,28 @@ export function TruckStockPanel() {
     return Array.from(byKey.values()).sort((a, b) => a.localeCompare(b));
   }, [locations, rows, usedRows]);
 
-  // Available quantity per part across all branches — drives the "Other
-  // branches" chips and the "Total in stock" column. Only IN STOCK rows count
-  // (sold / used / returned / eBay / B2B / ticket parts aren't available),
-  // units Listed on eBay are left out, and a branch spelled two ways
-  // ("Jackson,MS" / "Jackson, MS") is one branch.
+  // Units per part across all branches — drives the "Other branches" chips
+  // and the "Total in stock" column. IN STOCK and EBAY rows count (a part
+  // marked EBAY is still on the shelf; only tickets hold parts back), units
+  // listed on eBay Listings are left out, and sold / used / returned / B2B /
+  // ticket parts don't count. A branch spelled two ways ("Jackson,MS" /
+  // "Jackson, MS") is one branch.
   const totalsByPart = useMemo(() => {
-    const map = new Map<string, { total: number; branches: { branch: string; qty: number }[] }>();
+    const map = new Map<string, PartTotals>();
     rows.forEach((r) => {
-      if (r.status !== "in_stock") return;
-      const qty = r.quantity - (onEbayByRow.get(r.id) ?? 0);
-      const key = r.partNo.trim().toLowerCase();
-      if (!map.has(key)) map.set(key, { total: 0, branches: [] });
+      if (r.status !== "in_stock" && r.status !== "ebay") return;
+      const qty = Math.max(0, r.quantity - (onEbayByRow.get(r.id) ?? 0));
+      const ebay = r.status === "ebay" ? qty : 0;
+      const key = stockPartKey(r.partNo);
+      if (!map.has(key)) map.set(key, { total: 0, ebay: 0, branches: [] });
       const entry = map.get(key)!;
       entry.total += qty;
+      entry.ebay += ebay;
       const b = entry.branches.find((x) => normBranch(x.branch) === normBranch(r.branch));
-      if (b) b.qty += qty;
-      else entry.branches.push({ branch: r.branch, qty });
+      if (b) {
+        b.qty += qty;
+        b.ebay += ebay;
+      } else entry.branches.push({ branch: r.branch, qty, ebay });
     });
     map.forEach((e) => e.branches.sort((a, b) => a.branch.localeCompare(b.branch)));
     return map;
@@ -452,13 +506,13 @@ export function TruckStockPanel() {
       if (l.kind !== view) return false;
       if (!branchOk(l.branch)) return false;
       if (!s) return true;
-      return [l.partNo, l.description, l.storageLocation, l.notes, l.returnType, l.createdByName].some((v) => v.toLowerCase().includes(s));
+      return [l.partNo, l.description, l.storageLocation, l.notes, l.returnType, l.createdByName, l.orderRef].some((v) => v.toLowerCase().includes(s));
     });
   }, [statusLines, view, search, branchFilter]);
 
   // Excel-style funnels on the stock table's headers — one set across every
   // branch section and page, applied after the search / branch / status boxes.
-  const totalOf = (r: TruckStockRow) => totalsByPart.get(r.partNo.trim().toLowerCase())?.total ?? 0;
+  const totalOf = (r: TruckStockRow) => totalsByPart.get(stockPartKey(r.partNo))?.total ?? 0;
   const stockFunnels = useColumnFunnels(
     filteredRows,
     {
@@ -468,13 +522,13 @@ export function TruckStockPanel() {
       Brand: (r) => r.manufacturer.trim(),
       Qty: (r) => String(r.quantity),
       Cost: (r) => (r.unitCost === null || r.unitCost === undefined ? "No cost" : money(r.unitCost)),
-      "On eBay": (r) => String(onEbayByRow.get(r.id) ?? 0),
+      "On eBay": (r) => ((onEbayByRow.get(r.id) ?? 0) > 0 ? `${onEbayByRow.get(r.id)}/${r.quantity}` : "Not listed"),
       Available: (r) => String(availableOf(r)),
       Status: (r) => shownStatusLabel(r),
       "Other branches": (r) =>
-        (totalsByPart.get(r.partNo.trim().toLowerCase())?.branches ?? []).some((b) => normBranch(b.branch) !== normBranch(r.branch) && b.qty > 0)
+        (totalsByPart.get(stockPartKey(r.partNo))?.branches ?? []).some((b) => normBranch(b.branch) !== normBranch(r.branch) && b.qty > 0)
           ? "At other branches"
-          : "Only here",
+          : "None elsewhere",
       "Total in stock": (r) => String(totalOf(r)),
       Notes: (r) => r.notes.trim(),
       "Date Added": (r) => (r.createdAt ? formatDateAdded(r.createdAt) : ""),
@@ -521,17 +575,18 @@ export function TruckStockPanel() {
   // Excel-style funnels on the Sold / B2B / Return, Used, On Ticket and Missing tables.
   const dayText = (iso: string | null | undefined) => (iso ? new Date(iso).toLocaleDateString("en-US") : "");
   const lineType = (l: TruckStockStatusLine) =>
-    l.ebayOrderId ? (l.ebayTookStock ? "eBay order" : !l.truckStockId ? "NOT ON TRUCK STOCK" : "eBay · row was 0") : l.closedAt ? "Returned" : "By hand";
+    l.ebayOrderId ? EBAY_LINE_TAG[ebayLineKind(l)].label : l.closedAt ? "Returned" : l.kind === "sold" ? "Independent" : "By hand";
   const lineFunnels = useColumnFunnels(
     searchedLines,
     {
       Branch: (l) => l.branch.trim(),
       "Part No": (l) => l.partNo.trim(),
-      Qty: (l) => String(l.quantity),
+      Qty: (l) => (l.ebayOrderId ? `${l.quantity}/${l.ebayOrderQty ?? l.quantity}` : String(l.quantity)),
       "Return Type": (l) => l.returnType.trim(),
       Description: (l) => l.description.trim(),
       "Stored At": (l) => l.storageLocation.trim(),
       "eBay Status": (l) => (l.ebayOrderId ? l.ebayStatus || "Not found" : "Not eBay"),
+      "Order Date": (l) => (l.ebayOrderDate ? l.ebayOrderDate : l.ebayOrderId ? "No date" : "Not eBay"),
       Note: (l) => l.notes.trim(),
       Added: (l) => dayText(l.createdAt),
       "Added By": (l) => l.createdByName.trim(),
@@ -539,7 +594,15 @@ export function TruckStockPanel() {
     },
     (l) => l.id,
   );
-  const filteredLines = lineFunnels.visible;
+  // Sold tab: a count in the summary bar shows only those lines (click again for all).
+  const [soldKind, setSoldKind] = useState<SoldKindFilter | null>(null);
+  const filteredLines = useMemo(
+    () =>
+      view === "sold" && soldKind
+        ? lineFunnels.visible.filter((l) => (soldKind === "ebay" ? !!l.ebayOrderId : soldKindOf(l) === soldKind))
+        : lineFunnels.visible,
+    [lineFunnels.visible, view, soldKind],
+  );
   const usedFunnels = useColumnFunnels(
     searchedUsed,
     {
@@ -588,34 +651,26 @@ export function TruckStockPanel() {
   const filteredMissing = missingFunnels.visible;
   const anyFunnel = stockFunnels.activeCount + lineFunnels.activeCount + usedFunnels.activeCount + onTicketFunnels.activeCount + missingFunnels.activeCount > 0;
 
-  // Sold card date range: preset (remembered) or custom From / To (YYYY-MM-DD).
-  const [soldRange, setSoldRange] = useRememberedState("truck-stock:sold-range", "month");
+  // Sold card date range: a month (this month by default), or From / To dates
+  // (YYYY-MM-DD) — when either date is set it wins over the month.
+  const [soldMonth, setSoldMonth] = useState(() => todayISO().slice(0, 7));
   const [soldFrom, setSoldFrom] = useState("");
   const [soldTo, setSoldTo] = useState("");
   const soldWindow = useMemo(() => {
+    const fmt = (d: Date) => d.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+    const p = (v: string) => (/^\d{4}-\d{2}-\d{2}$/.test(v) ? new Date(`${v}T00:00:00`) : null);
+    const f = p(soldFrom);
+    const t = p(soldTo);
+    if (f || t) {
+      const end = t ? new Date(t.getFullYear(), t.getMonth(), t.getDate() + 1) : null;
+      return { from: f ? f.getTime() : -Infinity, to: end ? end.getTime() : Infinity, label: `${f ? fmt(f) : "…"} – ${t ? fmt(t) : "today"}` };
+    }
+    const m = /^(\d{4})-(\d{2})$/.exec(soldMonth);
     const now = new Date();
-    const day = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
-    const today = day(now);
-    const plus = (d: Date, n: number) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + n);
-    const fmt = (d: Date) => d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
-    let from: Date | null = null;
-    let to: Date | null = plus(today, 1);
-    let label = "";
-    if (soldRange === "today") { from = today; label = "today"; }
-    else if (soldRange === "7d") { from = plus(today, -6); label = "last 7 days"; }
-    else if (soldRange === "30d") { from = plus(today, -29); label = "last 30 days"; }
-    else if (soldRange === "last-month") { from = new Date(now.getFullYear(), now.getMonth() - 1, 1); to = new Date(now.getFullYear(), now.getMonth(), 1); label = from.toLocaleDateString("en-US", { month: "long" }); }
-    else if (soldRange === "year") { from = new Date(now.getFullYear(), 0, 1); label = String(now.getFullYear()); }
-    else if (soldRange === "all") { from = null; to = null; label = "all time"; }
-    else if (soldRange === "custom") {
-      const p = (v: string) => (/^d{4}-d{2}-d{2}$/.test(v) ? new Date(`${v}T00:00:00`) : null);
-      from = p(soldFrom);
-      const t = p(soldTo);
-      to = t ? plus(t, 1) : null;
-      label = from || t ? `${from ? fmt(from) : "…"} – ${t ? fmt(t) : "today"}` : "all time";
-    } else { from = new Date(now.getFullYear(), now.getMonth(), 1); label = now.toLocaleDateString("en-US", { month: "long" }); }
-    return { from: from ? from.getTime() : -Infinity, to: to ? to.getTime() : Infinity, label };
-  }, [soldRange, soldFrom, soldTo]);
+    const start = m ? new Date(Number(m[1]), Number(m[2]) - 1, 1) : new Date(now.getFullYear(), now.getMonth(), 1);
+    const end = new Date(start.getFullYear(), start.getMonth() + 1, 1);
+    return { from: start.getTime(), to: end.getTime(), label: start.toLocaleDateString("en-US", { month: "long", year: "numeric" }) };
+  }, [soldMonth, soldFrom, soldTo]);
 
   // Summary cards (follow the branch filter): per branch and in total.
   const summary = useMemo(() => {
@@ -639,7 +694,9 @@ export function TruckStockPanel() {
       if (isSlow(r)) { g.slow++; g.slowUnits += r.quantity; }
     }
     for (const l of statusLines ?? []) {
-      const at = Date.parse(l.createdAt);
+      // eBay sales count on the order's Order Date (like the eBay page's Total
+      // Earnings); other sales on the day they were marked Sold.
+      const at = l.ebayOrderDate && /^\d{4}-\d{2}-\d{2}$/.test(l.ebayOrderDate) ? new Date(`${l.ebayOrderDate}T00:00:00`).getTime() : Date.parse(l.createdAt);
       if (l.kind !== "sold" || !branchOk(l.branch) || !(at >= soldWindow.from && at < soldWindow.to)) continue;
       const g = get(l.branch);
       g.soldUnits += l.quantity;
@@ -659,9 +716,15 @@ export function TruckStockPanel() {
       (Object.keys(t) as (keyof Sum)[]).forEach((k) => { if (k !== "branch") (t[k] as number) += g[k] as number; });
       return t;
     }, blank("All"));
-    return { list, total, monthLabel: soldWindow.label };
+    // Listed on the eBay page but no Truck Stock to take them from (follows the branch filter).
+    let listedNoStock = 0;
+    for (const [key, units] of onEbayNoStock) {
+      const b = key.slice(0, key.indexOf("|"));
+      if (branchKeys.size === 0 || branchKeys.has(b)) listedNoStock += units;
+    }
+    return { list, total, monthLabel: soldWindow.label, listedNoStock };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rows, statusLines, missingRows, onEbayByRow, rowById, branchFilter, soldWindow]);
+  }, [rows, statusLines, missingRows, onEbayByRow, onEbayNoStock, branchKeys, rowById, branchFilter, soldWindow]);
   const [showSummaryBranches, setShowSummaryBranches] = useRememberedState("truck-stock:summary-branches", "");
 
   // Any filter changing invalidates whatever page we were on.
@@ -735,11 +798,66 @@ export function TruckStockPanel() {
 
   const handleSave = () => void saveDraft();
 
+  // "Mark as Sold → Yes, on eBay": the row keeps its status and a Shipped
+  // order goes on Parts Daily Report eBay → Orders. That order takes the units
+  // off the row and lists the sale on Sold by itself (0502), so the sale is
+  // only ever counted once.
+  const sellOnEbay = async (d: TruckStockRow, before: TruckStockRow | undefined, qty: number, note: string, sale: EbaySale) => {
+    const partNo = ebayListingPartNo(d, rows);
+    setBusy(true);
+    try {
+      if (sale.orderId) {
+        const same = (await findOrdersByOrderId(sale.orderId, ["Shipped", "Pending"])).filter((o) => stockPartKey(o.partNo) === stockPartKey(partNo));
+        if (same.length > 0) {
+          alert(`Order ${sale.orderId} for ${partNo} is already in Orders on Parts Daily Report eBay (${same[0].status}), so this sale is already counted. Nothing was changed.`);
+          return;
+        }
+      }
+      const saved = await upsertTruckStockRow({ ...d, status: before && before.status !== "sold" ? before.status : "in_stock" });
+      setRows((prev) => (prev.some((r) => r.id === saved.id) ? prev.map((r) => (r.id === saved.id ? saved : r)) : [...prev, saved]));
+      const order = await createEbayOrder({
+        orderExtId: sale.orderId,
+        partNo,
+        quantity: qty,
+        status: "Shipped",
+        orderEarnings: sale.amount,
+        orderDate: sale.orderDate,
+        salesAccount: sale.account,
+        branch: sale.branch,
+        notes: note,
+        ...(sale.fromListing ? {} : { noListing: true }),
+      });
+      void logActivity({
+        action: "ebay_order_added",
+        targetType: "ebay_daily_report",
+        targetId: order.id,
+        targetLabel: `${order.branch} — ${order.partNo || order.orderExtId || order.id}`,
+        details: { status: "Shipped", quantity: qty, earnings: sale.amount, orderDate: sale.orderDate, via: "Truck Stock: Mark as Sold (eBay)" },
+      });
+      setDraft(null);
+      // The database took the units off and added the Sold line: read them back.
+      try {
+        const [fresh, lines, counts] = await Promise.all([getTruckStockRowById(saved.id), getTruckStockStatusLines(), getOnEbayCounts()]);
+        if (fresh) setRows((prev) => prev.map((r) => (r.id === fresh.id ? fresh : r)));
+        setStatusLines(lines);
+        pageCache.onEbay = counts;
+        setOnEbayCounts(counts);
+      } catch {
+        /* shows on the next load */
+      }
+    } catch (err) {
+      alert(`Couldn't add the eBay order: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+
   // Status changed to Used or Missing → StockMoveDialog asks how many (and the
   // ticket # / reason, or a note); those units go to the Used / Missing list
   // and come off the row (the way Import treats a Used row). The row keeps the
   // rest under its old status, or takes the new one when none are left.
-  const saveDraft = async (move?: StockMove) => {
+  const saveDraft = async (move?: StockMove, ebay?: EbayListInput | "mark") => {
     if (!draft) return;
     if (!draft.branch.trim() || !draft.partNo.trim()) {
       alert("Branch and Part No are required.");
@@ -789,6 +907,10 @@ export function TruckStockPanel() {
       setMoveAsk(draft.status === "used" ? "used" : draft.status === "ticket" ? "ticket" : "missing");
       return;
     }
+    if (moving && move?.ebay) {
+      await sellOnEbay(draft, before, move.qty, move.reason, move.ebay);
+      return;
+    }
     if (moving && move) {
       const remaining = draft.quantity - move.qty;
       const keep: TruckStockStatus = before && before.status !== "used" && before.status !== "missing" && before.status !== "ticket" && !isLineKind(before.status) ? before.status : "in_stock";
@@ -805,6 +927,7 @@ export function TruckStockPanel() {
           description: draft.description,
           storageLocation: draft.storageLocation,
           notes: move.reason.trim(),
+          ...(move.sale ? { saleAmount: move.sale.amount, orderRef: move.sale.orderId } : {}),
         };
       } else if (draft.status === "ticket") {
         try {
@@ -863,6 +986,19 @@ export function TruckStockPanel() {
         };
       }
     }
+    // Status changed to EBAY → EbayListDialog asks to list it on Parts Daily
+    // Report eBay → Listings. Listed: the row stays IN STOCK and the database
+    // turns it EBAY by itself once every unit is listed (0482), and back to
+    // IN STOCK if the listing is ended. "Just mark EBAY" sets it by hand.
+    const listedNow = draft.id ? onEbayByRow.get(draft.id) ?? 0 : 0;
+    const toEbay = draft.status === "ebay" && before?.status !== "ebay" && draft.quantity - listedNow > 0;
+    if (toEbay && !ebay) {
+      setEbayAsk(true);
+      return;
+    }
+    const listing = toEbay && ebay && ebay !== "mark" ? ebay : null;
+    if (listing) toSave = { ...toSave, status: "in_stock" };
+    let listingError: string | null = null;
     setBusy(true);
     try {
       if (usedLine) {
@@ -920,7 +1056,48 @@ export function TruckStockPanel() {
         }
         return [...prev, saved];
       });
+      if (listing) {
+        let fallback: TruckStockRow | null = null;
+        try {
+          const created = await createEbayListing({
+            partNo: listing.partNo,
+            ebayAccount: listing.account,
+            branch: listing.branch,
+            price: listing.price,
+            quantity: listing.qty,
+            listedDate: listing.listedDate,
+            status: "Listed",
+          });
+          void logActivity({
+            action: "ebay_listing_added",
+            targetType: "ebay_daily_report",
+            targetId: created.id,
+            targetLabel: `${created.branch} — ${created.partNo || created.id}`,
+            details: { branch: created.branch, listedDate: created.listedDate, price: created.price, via: "Truck Stock: Status changed to EBAY" },
+          });
+        } catch (err) {
+          listingError = err instanceof Error ? err.message : String(err);
+          // Keep what they picked: EBAY by hand (not listed yet).
+          try {
+            fallback = await upsertTruckStockRow({ ...saved, status: "ebay" });
+          } catch {
+            /* the row stays IN STOCK */
+          }
+        }
+        // The database may have turned the row EBAY: read it back, with the On eBay counts.
+        try {
+          const [fresh, counts] = await Promise.all([fallback ? Promise.resolve(fallback) : getTruckStockRowById(saved.id), getOnEbayCounts()]);
+          pageCache.onEbay = counts;
+          setOnEbayCounts(counts);
+          if (fresh) setRows((prev) => prev.map((r) => (r.id === fresh.id ? fresh : r)));
+        } catch {
+          /* shows on the next load */
+        }
+      }
       setDraft(null);
+      if (listingError) {
+        alert(`Saved the row, but couldn't add the eBay listing: ${listingError}\n\nIt's marked EBAY (not listed yet). Add the listing on Parts Daily Report eBay → Listings.`);
+      }
     } catch (err) {
       alert(`Save failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -1450,8 +1627,8 @@ The part's status on ticket ${row.ticketNo} is not changed.` : ""}`)) return;
           onView={(v) => { setView(v); if (v !== "stock") setSlowOnly(false); }}
           onSlow={() => { setView("stock"); setSlowOnly(true); }}
           branchFilter={branchFilter}
-          soldRange={soldRange}
-          onSoldRange={setSoldRange}
+          soldMonth={soldMonth}
+          onSoldMonth={setSoldMonth}
           soldFrom={soldFrom}
           soldTo={soldTo}
           onSoldFrom={setSoldFrom}
@@ -1622,20 +1799,39 @@ The part's status on ticket ${row.ticketNo} is not changed.` : ""}`)) return;
           // Should match Parts Daily Report eBay → Shipped: one eBay line per Shipped order.
           const sold = statusLines.filter((l) => l.kind === "sold");
           const ebay = sold.filter((l) => l.ebayOrderId);
-          const took = ebay.filter((l) => l.ebayTookStock).length;
-          const notFound = ebay.filter((l) => !l.ebayTookStock && !l.truckStockId).length;
-          const rowZero = ebay.length - took - notFound;
+          const kinds = ebay.map(soldKindOf);
+          const took = kinds.filter((k) => k === "taken").length;
+          const notFound = kinds.filter((k) => k === "notFound").length;
+          const rowZero = kinds.filter((k) => k === "rowZero").length;
+          const listingNone = kinds.filter((k) => k === "listingNone").length;
           const byHand = sold.length - ebay.length + rows.filter((r) => r.status === "sold").length;
+          // Each count filters the list below; click it again (or "Show all") for everything.
+          // Plain text + a small colored dot (same dots as the Type column), easy on the eyes in both themes.
+          const chip = (k: SoldKindFilter, count: number, text: string, dot: string, title: string) => (
+            <button
+              type="button"
+              onClick={() => setSoldKind((cur) => (cur === k ? null : k))}
+              title={soldKind === k ? `${title} Showing only these. Click again to show all.` : `${title} Click to show only these.`}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 ${soldKind === k ? "border-blue-400/40 bg-blue-500/20 text-blue-200" : "border-white/10 text-slate-300 hover:bg-white/10"}`}
+            >
+              <span className={`h-2 w-2 shrink-0 rounded-full ${dot}`} />
+              <span className="font-semibold tabular-nums">{count.toLocaleString()}</span>
+              {text}
+            </button>
+          );
           return (
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-xs text-slate-300">
-              <span>
-                <span className="font-semibold text-white">{ebay.length.toLocaleString()}</span> eBay Shipped orders
-                <span className="text-slate-500"> (same as Parts Daily Report eBay → Shipped)</span>
-              </span>
-              <span className="text-fuchsia-200">{took.toLocaleString()} taken off stock</span>
-              {notFound > 0 ? <span className="font-semibold text-rose-300">{notFound.toLocaleString()} NOT ON TRUCK STOCK</span> : null}
-              {rowZero > 0 ? <span className="text-amber-200">{rowZero.toLocaleString()} row was already 0</span> : null}
-              <span className="text-slate-400">· {byHand.toLocaleString()} sold by hand</span>
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-xs text-slate-300">
+              {chip("ebay", ebay.length, "eBay orders", "bg-slate-400", "Every Shipped order on Parts Daily Report eBay.")}
+              {chip("taken", took, "taken off stock", "bg-emerald-500", "eBay sales that came off Truck Stock (by the order or its listing).")}
+              {notFound > 0 ? chip("notFound", notFound, "not on Truck Stock", "bg-rose-500", "The order's part # isn't on that branch's Truck Stock, so nothing came off.") : null}
+              {rowZero > 0 ? chip("rowZero", rowZero, "row was already 0", "bg-amber-500", "The Truck Stock row was already at 0, so nothing came off.") : null}
+              {listingNone > 0 ? chip("listingNone", listingNone, "listing took nothing", "bg-amber-500", "Its listing turned Sold but took nothing off Truck Stock.") : null}
+              {chip("independent", byHand, "Independent", "bg-sky-500", "Sold another way, not an eBay order.")}
+              {soldKind ? (
+                <button type="button" onClick={() => setSoldKind(null)} className="ml-auto rounded px-1.5 py-0.5 text-blue-200 hover:bg-white/10 hover:underline">
+                  Show all
+                </button>
+              ) : null}
             </div>
           );
         })() : null}
@@ -1708,7 +1904,7 @@ The part's status on ticket ${row.ticketNo} is not changed.` : ""}`)) return;
             Loading…
           </div>
         ) : isLineKind(view) && (statusLines === null || filteredLines.length > 0) && groupedByBranch.length === 0 ? (
-          <StatusLinesBlock funnel={lineFunnels.funnel} rowById={rowById} kind={view} lines={statusLines} error={statusLinesError} filtered={filteredLines} onBack={handleLineBack} onReturned={handleLineReturned} onDelete={handleLineDelete} busy={busy} />
+          <StatusLinesBlock funnel={lineFunnels.funnel} kind={view} lines={statusLines} error={statusLinesError} filtered={filteredLines} onBack={handleLineBack} onReturned={handleLineReturned} onDelete={handleLineDelete} busy={busy} />
         ) : groupedByBranch.length === 0 ? (
           <div className="rounded border border-white/10 bg-white/5 p-6 text-center text-sm text-slate-400">
             {isStatusTab(view)
@@ -1722,7 +1918,7 @@ The part's status on ticket ${row.ticketNo} is not changed.` : ""}`)) return;
         ) : (
           <>
           {isLineKind(view) ? (
-            <StatusLinesBlock funnel={lineFunnels.funnel} rowById={rowById} kind={view} lines={statusLines} error={statusLinesError} filtered={filteredLines} onBack={handleLineBack} onReturned={handleLineReturned} onDelete={handleLineDelete} busy={busy} />
+            <StatusLinesBlock funnel={lineFunnels.funnel} kind={view} lines={statusLines} error={statusLinesError} filtered={filteredLines} onBack={handleLineBack} onReturned={handleLineReturned} onDelete={handleLineDelete} busy={busy} />
           ) : null}
           {isLineKind(view) && filteredLines.length > 0 ? <p className="text-xs text-slate-400">Rows set to {STATUS_TAB_LABEL[view].toUpperCase()} as a whole (before "how many"):</p> : null}
           {groupedByBranch.map(([branch, branchRows]) => (
@@ -1739,6 +1935,8 @@ The part's status on ticket ${row.ticketNo} is not changed.` : ""}`)) return;
               anyEditing={!!(draft && draft.id)}
               funnelState={stockFunnels.filters}
               showCost={hasCost}
+              showAvailable={view !== "ebay"}
+              noEbay={!!ebayBranchKeys && !ebayBranchKeys.has(branchMatchKey(branch))}
               funnelRows={filteredRows}
               setEditingRow={setDraft}
               onEdit={(r) => setDraft({ ...r })}
@@ -1780,10 +1978,28 @@ The part's status on ticket ${row.ticketNo} is not changed.` : ""}`)) return;
           <StockMoveDialog
             kind={moveAsk}
             row={draft}
+            listed={draft.id ? onEbayByRow.get(draft.id) ?? 0 : 0}
             onCancel={() => setMoveAsk(null)}
             onConfirm={(move) => {
               setMoveAsk(null);
               void saveDraft(move);
+            }}
+          />
+        ) : null}
+
+        {ebayAsk && draft ? (
+          <EbayListDialog
+            row={draft}
+            free={draft.quantity - (draft.id ? onEbayByRow.get(draft.id) ?? 0 : 0)}
+            partNo={ebayListingPartNo(draft, rows)}
+            onCancel={() => setEbayAsk(false)}
+            onMarkOnly={() => {
+              setEbayAsk(false);
+              void saveDraft(undefined, "mark");
+            }}
+            onList={(input) => {
+              setEbayAsk(false);
+              void saveDraft(undefined, input);
             }}
           />
         ) : null}
@@ -1886,6 +2102,8 @@ const BranchSection = memo(BranchSectionInner, (a, b) =>
   a.funnelState === b.funnelState &&
   a.funnelRows === b.funnelRows &&
   a.showCost === b.showCost &&
+  a.showAvailable === b.showAvailable &&
+  a.noEbay === b.noEbay &&
   a.branchOptions === b.branchOptions &&
   a.busy === b.busy,
 );
@@ -1901,6 +2119,8 @@ function BranchSectionInner({
   editingRow,
   anyEditing,
   showCost,
+  showAvailable,
+  noEbay,
   setEditingRow,
   onEdit,
   onDelete,
@@ -1913,7 +2133,7 @@ function BranchSectionInner({
 }: {
   branch: string;
   rows: TruckStockRow[];
-  totalsByPart: Map<string, { total: number; branches: { branch: string; qty: number }[] }>;
+  totalsByPart: Map<string, PartTotals>;
   /** Units of each row Listed on eBay (migration 0477). */
   onEbayByRow: Map<string, number>;
   availableOf: (r: TruckStockRow) => number;
@@ -1925,6 +2145,10 @@ function BranchSectionInner({
   anyEditing: boolean;
   /** Cost column (migration 0504 in). */
   showCost: boolean;
+  /** Off on the eBay tab: every row there is listed, so On eBay (1/1, 1/2) already says what is free. */
+  showAvailable: boolean;
+  /** This branch isn't on the eBay page's branch list: it has no eBay. */
+  noEbay: boolean;
   /** Only used to know when to redraw (funnel selections / the rows they list). */
   funnelState: unknown;
   funnelRows: unknown;
@@ -1942,7 +2166,17 @@ function BranchSectionInner({
   return (
     <div className="rounded-xl border border-white/10 bg-white/5">
       <div className="sticky top-0 z-20 flex items-center justify-between rounded-t-xl px-4 py-2.5 border-b border-white/10 bg-slate-900 shadow-[0_4px_8px_-4px_rgba(0,0,0,0.6)]">
-        <h2 className="text-sm font-semibold text-white">{branch}</h2>
+        <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
+          {branch}
+          {noEbay ? (
+            <span
+              className="rounded-full border border-slate-400/40 bg-slate-500/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-300"
+              title={`${branch} isn't on the eBay page's branch list (Assignments tab), so its parts can't be listed or sold on eBay from here.`}
+            >
+              No eBay
+            </span>
+          ) : null}
+        </h2>
         <span className="text-xs text-slate-400">{rows.length} parts · {branchTotal} units</span>
       </div>
       <div className="overflow-x-auto">
@@ -1956,7 +2190,7 @@ function BranchSectionInner({
             <col className="w-[5%]" />
             {showCost ? <col className="w-[5%]" /> : null}
             <col className="w-[5%]" />
-            <col className="w-[6%]" />
+            {showAvailable ? <col className="w-[6%]" /> : null}
             <col className="w-[7%]" />
             <col className="" />
             <col className="w-[7%]" />
@@ -1974,16 +2208,16 @@ function BranchSectionInner({
                 { h: "Brand" },
                 { h: "Qty", right: true },
                 ...(showCost ? [{ h: "Cost", right: true, title: "Cost of one unit. Value = Qty × Cost." }] : []),
-                { h: "On eBay", right: true, title: "Units listed on eBay (Parts Daily Report eBAY → Listings, status Listed) — still on the shelf, can't be pulled or transferred" },
-                { h: "Available", right: true, title: "Qty minus what's listed on eBay — what can be pulled for a ticket or transferred" },
+                { h: "On eBay", right: true, title: "Listed on eBay / Qty on this row — e.g. 1/3 = 1 of the 3 is listed (Parts Daily Report eBAY → Listings, status Listed). Still on the shelf, but can't be pulled or transferred." },
+                ...(showAvailable ? [{ h: "Available", right: true, title: "Qty minus the units listed on eBay (Parts Daily Report eBay → Listings)" }] : []),
                 { h: "Status" },
-                { h: "Other branches", title: "Available IN STOCK units at other branches" },
-                { h: "Total in stock", right: true, title: "Available IN STOCK units across all branches (eBay listings left out)" },
+                { h: "Other branches", title: "Units at other branches (IN STOCK + EBAY, units listed on eBay left out). Green = IN STOCK, purple = marked EBAY." },
+                { h: "Total in stock", right: true, title: "Units across every branch, this one included (IN STOCK + EBAY, units listed on eBay left out). 2/24 = 2 of the 24 are marked EBAY (purple)." },
                 { h: "Notes" },
                 { h: "Date Added" },
                 { h: "Aging" },
               ].map(({ h, right, title }) => (
-                <th key={h} className={`px-3 py-2 ${right ? "text-right" : "text-left"} whitespace-nowrap`} title={title}>
+                <th key={h} className={`px-3 py-2 align-bottom leading-tight ${right ? "text-right" : "text-left"}`} title={title}>
                   <span className={`inline-flex items-center gap-0.5 ${right ? "justify-end" : ""}`}>
                     {h}
                     {funnel(h)}
@@ -1995,12 +2229,20 @@ function BranchSectionInner({
           </thead>
           <tbody>
             {rows.map((row) => {
-              const key = row.partNo.trim().toLowerCase();
-              const totals = totalsByPart.get(key);
+              const totals = totalsByPart.get(stockPartKey(row.partNo));
               const elsewhere = (totals?.branches || []).filter((b) => normBranch(b.branch) !== normBranch(row.branch) && b.qty > 0);
               const totalInStock = totals?.total ?? 0;
               const totalCell = (
-                <td className="px-3 py-2 text-right font-semibold text-emerald-200" title={`${totalInStock} available across all branches`}>
+                <td
+                  className="px-3 py-2 text-right font-semibold text-emerald-200"
+                  title={`${totalInStock} across all branches, this one included${totals?.ebay ? ` (${totals.ebay} of them marked EBAY, not listed yet)` : ""}. Units listed on eBay Listings are left out.`}
+                >
+                  {totals?.ebay ? (
+                    <>
+                      <span className="text-violet-300">{totals.ebay}</span>
+                      <span className="text-slate-500">/</span>
+                    </>
+                  ) : null}
                   {totalInStock}
                 </td>
               );
@@ -2014,15 +2256,15 @@ function BranchSectionInner({
                         params={{ module: "parts", submodule: "part-daily-report-ebay" }}
                         search={{ listing: row.partNo.trim() } as never}
                         className="inline-flex items-center rounded-full border border-violet-400/40 bg-violet-500/15 px-2 py-0.5 text-[10px] font-semibold text-violet-200 hover:bg-violet-500/30"
-                        title={`${listed} listed on eBay — open its listings on Parts Daily Report eBAY. Marking a listing Sold there takes it off Qty.`}
+                        title={`${listed} of the ${row.quantity} on this row ${listed === 1 ? "is" : "are"} listed on eBay — open its listings on Parts Daily Report eBAY. Marking a listing Sold there takes it off Qty.`}
                       >
-                        {listed}
+                        {listed}/{row.quantity}
                       </Link>
                     ) : (
                       <span className="text-slate-600">—</span>
                     )}
                   </td>
-                  <td className={`px-3 py-2 text-right font-semibold ${listed > 0 ? "text-amber-200" : "text-slate-300"}`}>{availableOf(row)}</td>
+                  {showAvailable ? <td className={`px-3 py-2 text-right font-semibold ${listed > 0 ? "text-amber-200" : "text-slate-300"}`}>{availableOf(row)}</td> : null}
                 </>
               );
               const isEditing = editingRow?.id === row.id;
@@ -2067,17 +2309,7 @@ function BranchSectionInner({
                       <StatusSelect value={d.status} onChange={(v) => setField("status", v)} className="w-full rounded border border-white/15 bg-slate-950 px-2 py-1 text-white focus:outline-none focus:border-blue-500" />
                     </td>
                     <td className="px-3 py-2">
-                      {elsewhere.length === 0 ? (
-                        <span className="text-slate-500">— only here</span>
-                      ) : (
-                        <div className="flex flex-wrap gap-1">
-                          {elsewhere.map((e) => (
-                            <span key={e.branch} className="inline-flex items-center gap-1 rounded-full border border-emerald-400/30 bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-200" title={`${e.qty} in stock at ${e.branch}`}>
-                              {e.branch} · {e.qty}
-                            </span>
-                          ))}
-                        </div>
-                      )}
+                      <OtherBranchesChips elsewhere={elsewhere} />
                     </td>
                     {totalCell}
                     <td className="px-2 py-1.5">
@@ -2114,7 +2346,7 @@ function BranchSectionInner({
                       return (
                         <button
                           type="button"
-                          onClick={() => onShowUsage(row.partNo)}
+                          onClick={() => onShowUsage(pn)}
                           className="block w-full text-left hover:text-blue-300"
                           title={`${row.partNo} · see every ticket using this part`}
                         >
@@ -2175,9 +2407,9 @@ function BranchSectionInner({
                     {row.status === "ebay" && !(onEbayByRow.get(row.id) ?? 0) ? (
                       <div
                         className="mt-0.5 w-fit whitespace-normal rounded-full border border-amber-400/50 bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-semibold leading-tight text-amber-200"
-                        title="Labeled EBAY, but there is no Listed listing for it on Parts Daily Report eBay → Listings. Enter the listing there (it moves to the eBay tab), or set the Status back to IN STOCK if it is not on eBay."
+                        title="Marked EBAY, but it is not on Parts Daily Report eBay → Listings yet, so it still counts as stock here and in Total in stock. Enter the listing there once it is up (it moves to the eBay tab), or set the Status back to IN STOCK."
                       >
-                        not on Listings
+                        not listed yet
                       </div>
                     ) : null}
                     {row.status !== "ebay" && (onEbayByRow.get(row.id) ?? 0) > 0 && (onEbayByRow.get(row.id) ?? 0) < row.quantity ? (
@@ -2190,21 +2422,7 @@ function BranchSectionInner({
                     ) : null}
                   </td>
                   <td className="px-3 py-2">
-                    {elsewhere.length === 0 ? (
-                      <span className="text-slate-500">— only here</span>
-                    ) : (
-                      <div className="flex flex-wrap gap-1">
-                        {elsewhere.map((e) => (
-                          <span
-                            key={e.branch}
-                            className="inline-flex items-center gap-1 rounded-full border border-emerald-400/30 bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-200"
-                            title={`${e.qty} in stock at ${e.branch}`}
-                          >
-                            {e.branch} · {e.qty}
-                          </span>
-                        ))}
-                      </div>
-                    )}
+                    <OtherBranchesChips elsewhere={elsewhere} />
                   </td>
                   {totalCell}
                   <td className="px-3 py-2 text-slate-300">{row.notes || ""}</td>
@@ -2301,7 +2519,7 @@ function UsedBranchSection({
             <tr>
               <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Part No{funnel("Part No")}</span></th>
               <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Ticket #{funnel("Ticket #")}</span></th>
-              <th className="px-3 py-2 text-right"><span className="inline-flex items-center gap-1 w-full justify-end">Qty{funnel("Qty")}</span></th>
+              <th className="px-3 py-2 text-center"><span className="inline-flex w-full items-center justify-center gap-1">Qty{funnel("Qty")}</span></th>
               <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Date Used{funnel("Date Used")}</span></th>
               <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Tech{funnel("Tech")}</span></th>
               <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Stored At{funnel("Stored At")}</span></th>
@@ -2327,7 +2545,7 @@ function UsedBranchSection({
                     <span title={ticketsInApp ? "Not a ticket in the app (from the sheet)" : undefined}>{row.ticketNo}</span>
                   )}
                 </td>
-                <td className="px-3 py-2 text-right font-semibold">{row.quantity}</td>
+                <td className="px-3 py-2 text-center font-semibold">{row.quantity}</td>
                 <td className="px-3 py-2 text-slate-300 whitespace-nowrap">{usedDateText(row.usedDate) || "—"}</td>
                 <td className="px-3 py-2 text-slate-300">{row.tech || "—"}</td>
                 <td className="px-3 py-2">
@@ -2416,7 +2634,7 @@ function OnTicketBranchSection({
             <tr>
               <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Part No{funnel("Part No")}</span></th>
               <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Ticket #{funnel("Ticket #")}</span></th>
-              <th className="px-3 py-2 text-right"><span className="inline-flex items-center gap-1 w-full justify-end">Qty{funnel("Qty")}</span></th>
+              <th className="px-3 py-2 text-center"><span className="inline-flex w-full items-center justify-center gap-1">Qty{funnel("Qty")}</span></th>
               <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Request{funnel("Request")}</span></th>
               <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Date Taken{funnel("Date Taken")}</span></th>
               <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Tech{funnel("Tech")}</span></th>
@@ -2449,7 +2667,7 @@ function OnTicketBranchSection({
                     <span title={ticketsInApp ? "Not a ticket in the app" : undefined}>{row.ticketNo}</span>
                   )}
                 </td>
-                <td className="px-3 py-2 text-right font-semibold">{row.quantity}</td>
+                <td className="px-3 py-2 text-center font-semibold">{row.quantity}</td>
                 <td className="px-3 py-2 whitespace-nowrap">
                   {row.requestStatus === null ? (
                     <span className="text-[11px] text-slate-400" title="Put on the ticket by setting the stock row to TICKET — no approval needed">Set to TICKET</span>
@@ -2506,8 +2724,265 @@ function OnTicketBranchSection({
   );
 }
 
+/** What EbayListDialog hands back: the listing to add on Parts Daily Report eBay → Listings. */
+type EbayListInput = { partNo: string; account: string; branch: string; price: number; qty: number; listedDate: string };
+
+/** Same as the eBay page's Add Listing: the dollars typed, the cents fixed per branch (Atlanta → $X.97). */
+function applyListingCents(price: number, cents: number): number {
+  return Number((Math.floor(Math.max(0, price)) + cents / 100).toFixed(2));
+}
+
+/**
+ * Part # for a listing made from this row: the part # itself (first word —
+ * "WB44X48678 HIDDEN BAKE ELEMENT" lists as WB44X48678, which still ties to
+ * this row), or the whole Part No when the branch also has a row with just
+ * that part #, so the listing ties to this row and not that one.
+ */
+function ebayListingPartNo(row: TruckStockRow, rows: TruckStockRow[]): string {
+  const pn = ebayPartFirst(row.partNo) || row.partNo.trim();
+  if (ebayPartKey(pn) === ebayPartKey(row.partNo)) return pn;
+  const clash = rows.some((r) => r.id !== row.id && branchMatchKey(r.branch) === branchMatchKey(row.branch) && ebayPartKey(r.partNo) === ebayPartKey(pn));
+  return clash ? row.partNo.trim() : pn;
+}
+
+/**
+ * Status changed to EBAY: list it on Parts Daily Report eBay → Listings with
+ * the same details as Add Listing there (account, price with the branch's
+ * cents, how many, date), or just mark it EBAY by hand (not listed yet).
+ */
+function EbayListDialog({
+  row,
+  free,
+  partNo,
+  onCancel,
+  onMarkOnly,
+  onList,
+}: {
+  row: TruckStockRow;
+  free: number;
+  partNo: string;
+  onCancel: () => void;
+  onMarkOnly: () => void;
+  onList: (input: EbayListInput) => void;
+}) {
+  const [accounts, setAccounts] = useState<string[] | null>(null);
+  const [cents, setCents] = useState<EbayBranchCent[] | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [account, setAccount] = useState("");
+  const [price, setPrice] = useState("");
+  const [qty, setQty] = useState(free);
+  const [listedDate, setListedDate] = useState(todayISO());
+  useEffect(() => {
+    let alive = true;
+    Promise.all([getEbayAccounts().catch(() => [] as { name: string }[]), getEbayBranchCents()])
+      .then(([acc, c]) => {
+        if (!alive) return;
+        const names = acc.length > 0 ? acc.map((a) => a.name) : [...EBAY_SALES_ACCOUNTS];
+        setAccounts(names);
+        setAccount((cur) => cur || names[0] || "");
+        setCents(c);
+      })
+      .catch((err) => {
+        if (alive) setLoadError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const listedBefore = row.quantity - free;
+  const ebayBranch = cents?.find((c) => branchMatchKey(c.branch) === branchMatchKey(row.branch)) ?? null;
+  const typed = Number(price);
+  const priceOk = price.trim() !== "" && Number.isFinite(typed) && typed > 0;
+  const finalPrice = priceOk ? (ebayBranch ? applyListingCents(typed, ebayBranch.cents) : Number(typed.toFixed(2))) : 0;
+  const qtyOk = Number.isInteger(qty) && qty >= 1 && qty <= free;
+  const loaded = !!accounts && !!cents;
+  const canList = loaded && !!ebayBranch && !!account && priceOk && finalPrice > 0 && qtyOk && !!listedDate;
+  const money2 = (n: number) => n.toLocaleString("en-US", { style: "currency", currency: "USD" });
+  const box = "rounded border bg-slate-900 px-2 py-1.5 text-white focus:outline-none focus:border-blue-500";
+  const input = `${box} border-white/15`;
+
+  return (
+    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-4" onClick={onCancel}>
+      <div className="w-full max-w-md rounded-xl border border-white/10 bg-slate-950 text-white shadow-2xl" onClick={(e) => e.stopPropagation()}>
+        <header className="rounded-t-xl border-b border-white/10 bg-white/5 px-5 py-3">
+          <h2 className="text-base font-semibold">List it on eBay?</h2>
+          <p className="text-xs text-slate-400">
+            Adds it to Parts Daily Report eBay → Listings, same as Add Listing there.
+          </p>
+        </header>
+        <form
+          className="space-y-3 p-5 text-xs"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (canList && ebayBranch) onList({ partNo, account, branch: ebayBranch.branch, price: finalPrice, qty, listedDate });
+          }}
+        >
+          <div className="grid grid-cols-2 gap-2 rounded-md border border-white/10 bg-white/5 p-3">
+            <div>
+              <div className="text-slate-400">Part #</div>
+              <div className="font-mono font-semibold">{partNo}</div>
+            </div>
+            <div>
+              <div className="text-slate-400">Branch</div>
+              <div className="font-semibold">{ebayBranch?.branch ?? row.branch}</div>
+            </div>
+            <div className="col-span-2 text-slate-400">
+              {row.quantity} on this row{listedBefore > 0 ? `, ${listedBefore} already listed` : ""} · {free} can be listed
+            </div>
+          </div>
+
+          {loadError ? (
+            <p className="rounded-md border border-rose-400/40 bg-rose-500/10 p-2 text-rose-200">Couldn't load the eBay accounts / branches: {loadError}</p>
+          ) : !loaded ? (
+            <p className="text-slate-400">Loading eBay accounts…</p>
+          ) : !ebayBranch ? (
+            <p className="rounded-md border border-amber-400/40 bg-amber-500/10 p-2 text-amber-100">
+              <span className="mr-1.5 rounded-full border border-slate-400/40 bg-slate-500/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-300">No eBay</span>
+              {row.branch} has no eBay (it isn't on the eBay page's branch list), so it can't be listed. Mark it EBAY only if another branch will list it.
+            </p>
+          ) : null}
+
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300">eBay account *</span>
+            <select value={account} onChange={(e) => setAccount(e.target.value)} disabled={!accounts} className={input}>
+              {(accounts ?? []).map((a) => (
+                <option key={a} value={a}>{a}</option>
+              ))}
+            </select>
+          </label>
+
+          <div className="grid grid-cols-2 gap-3">
+            <label className="flex flex-col gap-1">
+              <span className="text-slate-300">{ebayBranch ? `Price ($, cents auto-set to .${String(ebayBranch.cents).padStart(2, "0")})` : "Price ($)"} *</span>
+              <input
+                type="number"
+                min={0}
+                step="0.01"
+                value={price}
+                onChange={(e) => setPrice(e.target.value)}
+                // Same as the eBay page: the branch's set cents fill in (45 → 45.97 for a .97 branch).
+                onBlur={() => {
+                  if (priceOk && ebayBranch) setPrice(applyListingCents(typed, ebayBranch.cents).toFixed(2));
+                }}
+                placeholder="0"
+                autoFocus
+                className={input}
+              />
+              {priceOk && ebayBranch ? (
+                <span className="text-slate-400">
+                  Saved as <span className="font-semibold text-emerald-300">{money2(finalPrice)}</span> ({ebayBranch.branch} prices end in .{String(ebayBranch.cents).padStart(2, "0")})
+                </span>
+              ) : !priceOk ? (
+                <span className="text-slate-500">Enter the price.</span>
+              ) : null}
+            </label>
+            <label className="flex flex-col gap-1">
+              <span className="text-slate-300">How many? *</span>
+              <input
+                type="number"
+                min={1}
+                max={free}
+                value={Number.isFinite(qty) ? qty : ""}
+                onChange={(e) => setQty(e.target.value === "" ? NaN : Math.trunc(Number(e.target.value)))}
+                className={`${box} ${qtyOk ? "border-white/15" : "border-rose-500"}`}
+              />
+              {!qtyOk ? <span className="text-rose-300">Enter 1 to {free}.</span> : null}
+            </label>
+          </div>
+
+          <label className="flex flex-col gap-1">
+            <span className="text-slate-300">Listed date *</span>
+            <input type="date" value={listedDate} onChange={(e) => setListedDate(e.target.value)} className={`${input} w-40 [color-scheme:dark]`} />
+          </label>
+
+          {qtyOk ? (
+            <p className="text-slate-400">
+              {qty >= free
+                ? "Every unit is listed, so the row turns EBAY by itself and moves to the eBay tab. If the listing is ended, it goes back to IN STOCK."
+                : `${free - qty} stay IN STOCK; the row shows ${listedBefore + qty} of ${row.quantity} on eBay.`}
+            </p>
+          ) : null}
+
+          <div className="flex flex-wrap justify-end gap-2 pt-2">
+            <button type="button" onClick={onCancel} className="rounded border border-white/15 px-3 py-1.5 text-sm text-slate-300 hover:bg-white/10">
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={onMarkOnly}
+              title="Saves the row as EBAY without a listing. It shows “not listed yet” until the listing is entered on the eBay page."
+              className="rounded border border-violet-400/40 px-3 py-1.5 text-sm text-violet-200 hover:bg-violet-500/15"
+            >
+              Just mark EBAY
+            </button>
+            <button type="submit" disabled={!canList} className="rounded bg-blue-600 px-3 py-1.5 text-sm font-semibold text-white hover:bg-blue-500 disabled:opacity-40">
+              {`List ${qtyOk ? qty : ""} on eBay`}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
 /** What StockMoveDialog hands back: how many, and the ticket # / reason (Used) or note (Missing). */
-type StockMove = { qty: number; ticketNo: string; reason: string; returnType?: string };
+type StockMove = { qty: number; ticketNo: string; reason: string; returnType?: string; ebay?: EbaySale; sale?: { amount: number; orderId: string } };
+/**
+ * How an eBay Sold line came off Truck Stock (0502): by the order itself, by
+ * the eBay listing that sold (that listing took the units — not "row was 0"),
+ * or not at all, and why.
+ */
+type EbayLineKind = "order" | "listing" | "listingNone" | "notFound" | "rowZero";
+function ebayLineKind(l: TruckStockStatusLine): EbayLineKind {
+  if (l.ebayTookStock) return "order";
+  if (l.ebayListingTook !== null) return l.ebayListingTook > 0 ? "listing" : "listingNone";
+  if (!l.truckStockId) return "notFound";
+  return "rowZero";
+}
+const EBAY_LINE_TAG: Record<EbayLineKind, { label: string; dot: string; text: string; title: string }> = {
+  order: {
+    label: "eBay",
+    dot: "bg-emerald-500",
+    text: "text-slate-200",
+    title: "eBay sale — taken off Truck Stock when the order was marked Shipped. To undo, set that order back to Pending / Cancelled on Parts Daily Report eBay — the stock comes back by itself.",
+  },
+  listing: {
+    label: "eBay",
+    dot: "bg-emerald-500",
+    text: "text-slate-200",
+    title: "eBay sale — taken off Truck Stock when its eBay listing turned Sold (Parts Daily Report eBay → Listings). To undo, set the order back to Pending / Cancelled — the stock comes back by itself.",
+  },
+  listingNone: {
+    label: "eBay",
+    dot: "bg-amber-500",
+    text: "text-slate-200",
+    title: "eBay sale — its listing turned Sold but took nothing off Truck Stock (marked Sold only, or no stock at that branch).",
+  },
+  notFound: {
+    label: "NOT ON TRUCK STOCK",
+    dot: "bg-rose-500",
+    text: "text-rose-300",
+    title: "This part # isn't on that branch's Truck Stock, so nothing was taken off. Check the order's part # / branch, or add the part to Truck Stock.",
+  },
+  rowZero: {
+    label: "eBay",
+    dot: "bg-amber-500",
+    text: "text-slate-200",
+    title: "eBay sale — the Truck Stock row was already at 0 when the order was Shipped, so nothing was taken off (it was probably marked sold by hand).",
+  },
+};
+
+/** The Sold tab's summary counts, used to filter the list ("ebay" = every eBay line). */
+type SoldKindFilter = "ebay" | "taken" | "notFound" | "rowZero" | "listingNone" | "independent";
+function soldKindOf(l: TruckStockStatusLine): Exclude<SoldKindFilter, "ebay"> {
+  if (!l.ebayOrderId) return "independent";
+  const k = ebayLineKind(l);
+  return k === "order" || k === "listing" ? "taken" : k;
+}
+
+/** "Yes, on eBay" on Mark as Sold: the Shipped order to add on Parts Daily Report eBay → Orders. */
+type EbaySale = { amount: number; orderId: string; account: string; branch: string; orderDate: string; fromListing: boolean };
 
 /** RETURN types — the same RA list as a part's status on the ticket. */
 const RETURN_TYPES = ["RA - Defect", "RA - DMG", "RA - PNN", "RA - Qty Discrepancy"] as const;
@@ -2517,11 +2992,11 @@ const RETURN_TYPES = ["RA - Defect", "RA - DMG", "RA - PNN", "RA - Qty Discrepan
  * then for Used a ticket # — or, with no ticket, a reason (required) — and for
  * Missing an optional note (where it was last seen …).
  */
-function StockMoveDialog({ kind, row, onCancel, onConfirm }: { kind: "ticket" | "used" | "missing" | TruckStockStatusLineKind; row: TruckStockRow; onCancel: () => void; onConfirm: (move: StockMove) => void }) {
+function StockMoveDialog({ kind, row, listed = 0, onCancel, onConfirm }: { kind: "ticket" | "used" | "missing" | TruckStockStatusLineKind; row: TruckStockRow; listed?: number; onCancel: () => void; onConfirm: (move: StockMove) => void }) {
   const [qty, setQty] = useState(kind === "ticket" || kind === "used" ? Math.min(1, row.quantity) : row.quantity);
   const [ticketNo, setTicketNo] = useState("");
   const [reason, setReason] = useState("");
-  if (kind === "sold" || kind === "b2b" || kind === "return") return <StatusQtyForm kind={kind} row={row} onCancel={onCancel} onConfirm={onConfirm} />;
+  if (kind === "sold" || kind === "b2b" || kind === "return") return <StatusQtyForm kind={kind} row={row} listed={listed} onCancel={onCancel} onConfirm={onConfirm} />;
   if (kind === "ticket" || kind === "used")
     return <TicketMoveForm mode={kind} row={row} qty={qty} setQty={setQty} ticketNo={ticketNo} setTicketNo={setTicketNo} note={reason} setNote={setReason} onCancel={onCancel} onConfirm={onConfirm} />;
   // Only Missing gets here now (Used and Ticket use TicketMoveForm, Return its own form).
@@ -2599,18 +3074,69 @@ function StockMoveDialog({ kind, row, onCancel, onConfirm }: { kind: "ticket" | 
 }
 
 /** Status set to SOLD / B2B / RETURN: how many (they come off the row onto that tab's list), Return's type (required), and a note. */
-function StatusQtyForm({ kind, row, onCancel, onConfirm }: { kind: TruckStockStatusLineKind; row: TruckStockRow; onCancel: () => void; onConfirm: (move: StockMove) => void }) {
+function StatusQtyForm({ kind, row, listed = 0, onCancel, onConfirm }: { kind: TruckStockStatusLineKind; row: TruckStockRow; listed?: number; onCancel: () => void; onConfirm: (move: StockMove) => void }) {
   const [qty, setQty] = useState(Math.min(1, row.quantity));
   const [type, setType] = useState("");
   const [note, setNote] = useState("");
-  // Sold: an eBay sale must go in as a Shipped order on Parts Daily Report
-  // eBay (it comes off stock by itself) — marking it here too counts it twice.
+  // Sold on eBay: adds a Shipped order on Parts Daily Report eBay (amount,
+  // order ID, account, date) — that order takes it off stock, so it's never
+  // counted twice. Sold another way: just the Sold line.
   const [soldWhere, setSoldWhere] = useState<"" | "ebay" | "other">("");
+  const [amount, setAmount] = useState("");
+  const [orderId, setOrderId] = useState("");
+  const [account, setAccount] = useState("");
+  const [orderDate, setOrderDate] = useState(todayISO());
+  const [fromListing, setFromListing] = useState(true);
+  const [accounts, setAccounts] = useState<string[] | null>(null);
+  const [cents, setCents] = useState<EbayBranchCent[] | null>(null);
+  const [ebayLoadError, setEbayLoadError] = useState<string | null>(null);
   const isReturn = kind === "return";
   const isSold = kind === "sold";
+  useEffect(() => {
+    if (!isSold || accounts) return;
+    let alive = true;
+    Promise.all([getEbayAccounts().catch(() => [] as { name: string }[]), getEbayBranchCents()])
+      .then(([acc, c]) => {
+        if (!alive) return;
+        const names = acc.length > 0 ? acc.map((a) => a.name) : [...EBAY_SALES_ACCOUNTS];
+        setAccounts(names);
+        setAccount((cur) => cur || names.find((n) => /warehouse_101/i.test(n)) || names[0] || "");
+        setCents(c);
+      })
+      .catch((err) => {
+        if (alive) setEbayLoadError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      alive = false;
+    };
+  }, [isSold, soldWhere, accounts]);
+  const ebayLoaded = !!accounts && !!cents;
+  const ebayBranch = cents?.find((c) => branchMatchKey(c.branch) === branchMatchKey(row.branch)) ?? null;
+  // The branch isn't on the eBay page's branch list: it has no eBay, so only "sold another way".
+  const noEbay = !!cents && cents.length > 0 && !ebayBranch;
+  useEffect(() => {
+    if (noEbay) setSoldWhere((w) => (w === "other" ? w : "other"));
+  }, [noEbay]);
+  const amountOk = amount.trim() !== "" && Number.isFinite(Number(amount)) && Number(amount) > 0;
+  const box = "rounded border bg-slate-900 px-2 py-1.5 text-white focus:outline-none focus:border-blue-500";
+  const ebayOk = ebayLoaded && !!ebayBranch && !!account && amountOk && !!orderDate && orderId.trim() !== "";
+  const amountFields = (
+    <div className="grid grid-cols-2 gap-3">
+      <label className="flex flex-col gap-1">
+        <span className="text-slate-300">{soldWhere === "ebay" ? "Earnings ($) *" : "Amount ($) *"}</span>
+        <input type="number" min={0} step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="0.00" className={`${box} ${amount === "" || amountOk ? "border-white/15" : "border-rose-500"}`} />
+        {!amountOk ? <span className="text-slate-500">{soldWhere === "ebay" ? "What eBay paid (Earnings)." : "What the buyer paid."}</span> : null}
+      </label>
+      <label className="flex flex-col gap-1">
+        <span className="text-slate-300">{soldWhere === "ebay" ? "Order ID *" : "Order ID"}</span>
+        <input value={orderId} onChange={(e) => setOrderId(e.target.value)} placeholder={soldWhere === "ebay" ? "eBay order #" : "Optional"} maxLength={60} className={`${box} border-white/15`} />
+        {soldWhere === "ebay" && !orderId.trim() ? <span className="text-slate-500">Needed for eBay: Orders requires it, and it stops the same sale being entered twice.</span> : null}
+      </label>
+    </div>
+  );
   const label = kind === "sold" ? "Sold" : kind === "b2b" ? "B2B" : "Return";
   const qtyOk = Number.isInteger(qty) && qty >= 1 && qty <= row.quantity;
-  const canSave = qtyOk && (!isReturn || !!type) && (!isSold || soldWhere === "other");
+  const canSave = qtyOk && (!isReturn || !!type) && (!isSold || (soldWhere === "other" && amountOk) || (soldWhere === "ebay" && ebayOk));
   const left = row.quantity - (qtyOk ? qty : 0);
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-4" onClick={onCancel}>
@@ -2625,10 +3151,31 @@ function StatusQtyForm({ kind, row, onCancel, onConfirm }: { kind: TruckStockSta
           className="space-y-3 p-5 text-xs"
           onSubmit={(e) => {
             e.preventDefault();
-            if (canSave) onConfirm({ qty, ticketNo: "", reason: isSold ? ["Not eBay", note.trim()].filter(Boolean).join(" · ") : note.trim(), returnType: isReturn ? type : undefined });
+            if (!canSave) return;
+            if (isSold && soldWhere === "ebay" && ebayBranch) {
+              onConfirm({
+                qty,
+                ticketNo: "",
+                reason: note.trim(),
+                ebay: { amount: Number(Number(amount).toFixed(2)), orderId: orderId.trim(), account, branch: ebayBranch.branch, orderDate, fromListing: listed > 0 && fromListing },
+              });
+              return;
+            }
+            onConfirm({
+              qty,
+              ticketNo: "",
+              reason: isSold ? ["Not eBay", note.trim()].filter(Boolean).join(" · ") : note.trim(),
+              returnType: isReturn ? type : undefined,
+              sale: isSold ? { amount: Number(Number(amount).toFixed(2)), orderId: orderId.trim() } : undefined,
+            });
           }}
         >
-          {isSold ? (
+          {isSold && noEbay ? (
+            <div className="flex flex-wrap items-center gap-1.5 rounded-md border border-white/15 bg-white/5 p-3 text-slate-200">
+              <span className="rounded-full border border-slate-400/40 bg-slate-500/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-300">No eBay</span>
+              {row.branch} has no eBay, so this is an <span className="font-semibold">Independent</span> sale.
+            </div>
+          ) : isSold ? (
             <div className="space-y-2 rounded-md border border-amber-400/40 bg-amber-500/10 p-3">
               <div className="font-semibold text-amber-200">Was this sold on eBay? *</div>
               <div className="flex flex-wrap gap-2">
@@ -2645,11 +3192,11 @@ function StatusQtyForm({ kind, row, onCancel, onConfirm }: { kind: TruckStockSta
               </div>
               {soldWhere === "ebay" ? (
                 <p className="text-amber-100">
-                  Don't mark it here. Add it as a <span className="font-semibold">Shipped</span> order on{" "}
+                  Adds it as a <span className="font-semibold">Shipped</span> order on{" "}
                   <Link to="/m/$module/$submodule" params={{ module: "parts", submodule: "part-daily-report-ebay" }} className="font-semibold text-blue-300 underline">
                     Parts Daily Report eBay
-                  </Link>
-                  . It comes off Truck Stock and shows on Sold by itself. Marking it here too would count the sale twice.
+                  </Link>{" "}
+                  → Orders. That order takes it off Truck Stock and shows on Sold, so it's counted once.
                 </p>
               ) : soldWhere === "" ? (
                 <p className="text-slate-400">eBay sales come off Truck Stock by themselves once the order is Shipped.</p>
@@ -2677,6 +3224,43 @@ function StatusQtyForm({ kind, row, onCancel, onConfirm }: { kind: TruckStockSta
               <span className="text-slate-500">{left} stay{left === 1 ? "s" : ""} on the row.</span>
             )}
           </label>
+          {isSold && soldWhere === "other" ? amountFields : null}
+          {isSold && soldWhere === "ebay" ? (
+            <div className="space-y-3">
+              {ebayLoadError ? (
+                <p className="rounded-md border border-rose-400/40 bg-rose-500/10 p-2 text-rose-200">Couldn't load the eBay accounts / branches: {ebayLoadError}</p>
+              ) : !ebayLoaded ? (
+                <p className="text-slate-400">Loading eBay accounts…</p>
+              ) : !ebayBranch ? (
+                <p className="rounded-md border border-amber-400/40 bg-amber-500/10 p-2 text-amber-100">
+                  {row.branch} isn't set up on the eBay page yet (Assignments tab, branch cents), so the order can't be added from here.
+                </p>
+              ) : null}
+              {amountFields}
+              <div className="grid grid-cols-2 gap-3">
+                <label className="flex flex-col gap-1">
+                  <span className="text-slate-300">eBay account *</span>
+                  <select value={account} onChange={(e) => setAccount(e.target.value)} disabled={!accounts} className={`${box} border-white/15`}>
+                    {(accounts ?? []).map((a) => (
+                      <option key={a} value={a}>{a}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="flex flex-col gap-1">
+                  <span className="text-slate-300">Order date *</span>
+                  <input type="date" value={orderDate} onChange={(e) => setOrderDate(e.target.value)} className={`${box} border-white/15 [color-scheme:dark]`} />
+                </label>
+              </div>
+              {listed > 0 ? (
+                <label className="flex items-start gap-2 rounded-md border border-violet-400/30 bg-violet-500/10 p-2 text-violet-100">
+                  <input type="checkbox" checked={fromListing} onChange={(e) => setFromListing(e.target.checked)} className="mt-0.5" />
+                  <span>
+                    It sold from its eBay listing ({listed} listed). That listing turns Sold. Untick if it was a separate sale; the listing then stays up.
+                  </span>
+                </label>
+              ) : null}
+            </div>
+          ) : null}
           {isReturn ? (
             <label className="flex flex-col gap-1">
               <span className="text-slate-300">Return type *</span>
@@ -2694,7 +3278,7 @@ function StatusQtyForm({ kind, row, onCancel, onConfirm }: { kind: TruckStockSta
             </label>
           ) : null}
           <label className="flex flex-col gap-1">
-            <span className="text-slate-300">{isReturn ? "Note / RA #" : kind === "sold" ? "Note — buyer, order #" : "Note — which B2B account / order #"}</span>
+            <span className="text-slate-300">{isReturn ? "Note / RA #" : kind === "sold" ? (soldWhere === "ebay" ? "Note" : "Note — buyer") : "Note — which B2B account / order #"}</span>
             <input
               value={note}
               onChange={(e) => setNote(e.target.value)}
@@ -2708,7 +3292,7 @@ function StatusQtyForm({ kind, row, onCancel, onConfirm }: { kind: TruckStockSta
               Cancel
             </button>
             <button type="submit" disabled={!canSave} className="rounded bg-blue-600 px-3 py-1.5 text-sm font-semibold text-white hover:bg-blue-500 disabled:opacity-40">
-              {`Mark ${qtyOk ? qty : ""} ${label}`}
+              {isSold && soldWhere === "ebay" ? `Mark ${qtyOk ? qty : ""} Sold on eBay` : `Mark ${qtyOk ? qty : ""} ${label}`}
             </button>
           </div>
         </form>
@@ -2719,7 +3303,7 @@ function StatusQtyForm({ kind, row, onCancel, onConfirm }: { kind: TruckStockSta
 
 /** Sold / B2B / Return tab: the units set to that status (how many), with Back to stock — and Mark Returned for a Return. */
 function StatusLinesBlock({
-  funnel, rowById, kind, lines, error, filtered, onBack, onReturned, onDelete, busy,
+  funnel, kind, lines, error, filtered, onBack, onReturned, onDelete, busy,
 }: {
   kind: TruckStockStatusLineKind;
   lines: TruckStockStatusLine[] | null;
@@ -2731,8 +3315,6 @@ function StatusLinesBlock({
   busy: boolean;
   /** Header funnel for a column (useColumnFunnels). */
   funnel: (col: string) => React.ReactNode;
-  /** Truck Stock rows by id — for the part's cost (profit on eBay sales). */
-  rowById: Map<string, TruckStockRow>;
 }) {
   if (lines === null) {
     return (
@@ -2767,7 +3349,7 @@ function StatusLinesBlock({
             <col className="w-[8%]" />
             {isSold ? <col className="w-[8%]" /> : null}
             {isSold ? <col className="w-[6%]" /> : null}
-            {isSold ? <col className="w-[6%]" /> : null}
+            {isSold ? <col className="w-[8%]" /> : null}
             <col />
             <col className="w-[13%]" />
             <col className="w-44" />
@@ -2776,13 +3358,13 @@ function StatusLinesBlock({
             <tr>
               <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Branch{funnel("Branch")}</span></th>
               <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Part No{funnel("Part No")}</span></th>
-              <th className="px-3 py-2 text-right"><span className="inline-flex items-center gap-1 w-full justify-end">Qty{funnel("Qty")}</span></th>
+              <th className="px-3 py-2 text-center"><span className="inline-flex w-full items-center justify-center gap-1">Qty{funnel("Qty")}</span></th>
               {isReturn ? <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Return Type{funnel("Return Type")}</span></th> : null}
               <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Description{funnel("Description")}</span></th>
               <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Stored At{funnel("Stored At")}</span></th>
               {isSold ? <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">eBay Status{funnel("eBay Status")}</span></th> : null}
               {isSold ? <th className="px-3 py-2 text-right" title="The eBay order's Earnings on Parts Daily Report eBay">Earnings</th> : null}
-              {isSold ? <th className="px-3 py-2 text-right" title="Earnings minus the part's Cost × Qty (Cost from the Truck Stock row)">Profit</th> : null}
+              {isSold ? <th className="px-3 py-2 text-left" title="The eBay order's Order Date on Parts Daily Report eBay → Orders"><span className="inline-flex items-center gap-1">Order Date{funnel("Order Date")}</span></th> : null}
               <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Note{funnel("Note")}</span></th>
               <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Added{funnel("Added")}{funnel("Added By")}</span></th>
               <th className="px-3 py-2 text-right"><span className="inline-flex w-full items-center justify-end gap-1">Type{funnel("Type")}</span></th>
@@ -2793,7 +3375,12 @@ function StatusLinesBlock({
               <tr key={l.id} className={`border-t border-white/5 hover:bg-white/5 ${l.closedAt ? "opacity-70" : ""}`}>
                 <td className="px-3 py-2">{l.branch}</td>
                 <td className="px-3 py-2 font-mono">{l.partNo}</td>
-                <td className="px-3 py-2 text-right font-semibold">{l.quantity}</td>
+                <td
+                  className="px-3 py-2 text-center font-semibold tabular-nums"
+                  title={l.ebayOrderId ? `${l.quantity} of the eBay order's ${l.ebayOrderQty ?? l.quantity}` : undefined}
+                >
+                  {l.ebayOrderId ? `${l.quantity}/${l.ebayOrderQty ?? l.quantity}` : l.quantity}
+                </td>
                 {isReturn ? (
                   <td className="px-3 py-2">
                     <span className="inline-flex items-center rounded-full border border-white/30 bg-neutral-800 px-2 py-0.5 text-[10px] font-semibold text-white whitespace-nowrap">{l.returnType || "—"}</span>
@@ -2821,22 +3408,27 @@ function StatusLinesBlock({
                     )}
                   </td>
                 ) : null}
-                {isSold ? (() => {
-                  const cost = l.truckStockId ? rowById.get(l.truckStockId)?.unitCost : undefined;
-                  const profit = l.ebayEarnings !== null && cost != null ? l.ebayEarnings - cost * l.quantity : null;
-                  return (
-                    <>
-                      <td className="px-3 py-2 text-right tabular-nums text-slate-200">{l.ebayEarnings !== null ? money(l.ebayEarnings) : <span className="text-slate-600">—</span>}</td>
-                      <td
-                        className={`px-3 py-2 text-right font-semibold tabular-nums ${profit === null ? "" : profit >= 0 ? "text-emerald-300" : "text-rose-300"}`}
-                        title={profit !== null ? `${money(l.ebayEarnings ?? 0)} − ${money(cost ?? 0)} × ${l.quantity}` : l.ebayEarnings === null ? "Not an eBay sale" : "No cost on the Truck Stock row"}
-                      >
-                        {profit !== null ? money(profit) : <span className="font-normal text-slate-600">{l.ebayEarnings === null ? "—" : "no cost"}</span>}
-                      </td>
-                    </>
-                  );
-                })() : null}
-                <td className="px-3 py-2 text-slate-300">{l.notes}</td>
+                {isSold ? (
+                  <>
+                    <td
+                      className="px-3 py-2 text-right tabular-nums text-slate-200"
+                      title={l.ebayEarnings !== null ? "The eBay order's Earnings" : l.saleAmount !== null ? "Sold another way: the Amount typed on Mark as Sold" : undefined}
+                    >
+                      {l.ebayEarnings !== null ? money(l.ebayEarnings) : l.saleAmount !== null ? money(l.saleAmount) : <span className="text-slate-600">—</span>}
+                    </td>
+                    <td className="px-3 py-2 whitespace-nowrap text-slate-200">
+                      {l.ebayOrderDate ? (
+                        l.ebayOrderDate
+                      ) : (
+                        <span className="text-slate-600" title={l.ebayOrderId ? "The eBay order has no date" : "Marked SOLD by hand, not from an eBay order (see Added)"}>—</span>
+                      )}
+                    </td>
+                  </>
+                ) : null}
+                <td className="px-3 py-2 text-slate-300">
+                  {l.orderRef ? <div className="font-semibold text-slate-200">Order {l.orderRef}</div> : null}
+                  {l.notes}
+                </td>
                 <td className="px-3 py-2 text-slate-300">
                   {stamp(l.createdAt)}
                   <div className="text-[10px] text-slate-500">{l.createdByName || "—"}</div>
@@ -2845,22 +3437,11 @@ function StatusLinesBlock({
                   <div className="flex items-center justify-end gap-1">
                     {l.ebayOrderId ? (
                       <span
-                        className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold whitespace-nowrap ${
-                          l.ebayTookStock
-                            ? "border-fuchsia-400/40 bg-fuchsia-500/15 text-fuchsia-200"
-                            : !l.truckStockId
-                              ? "border-rose-400/60 bg-rose-600 text-white"
-                              : "border-amber-400/50 bg-amber-500/15 text-amber-200"
-                        }`}
-                        title={
-                          l.ebayTookStock
-                            ? "Taken off Truck Stock when the eBay order was marked Shipped. To undo, set that order back to Pending / Cancelled on Parts Daily Report eBay — the stock comes back by itself."
-                            : !l.truckStockId
-                              ? "This part # isn't on that branch's Truck Stock, so nothing was taken off. Check the order's part # / branch, or add the part to Truck Stock."
-                              : "The Truck Stock row was already at 0, so nothing was taken off (it was probably marked sold by hand)."
-                        }
+                        className={`inline-flex items-center gap-1.5 rounded-full border border-white/15 px-2 py-0.5 text-[10px] font-semibold whitespace-nowrap ${EBAY_LINE_TAG[ebayLineKind(l)].text}`}
+                        title={EBAY_LINE_TAG[ebayLineKind(l)].title}
                       >
-                        {l.ebayTookStock ? "eBay order" : !l.truckStockId ? "NOT ON TRUCK STOCK" : "eBay · row was 0"}
+                        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${EBAY_LINE_TAG[ebayLineKind(l)].dot}`} />
+                        {EBAY_LINE_TAG[ebayLineKind(l)].label}
                       </span>
                     ) : l.closedAt ? (
                       <span className="text-[11px] text-emerald-300" title={stamp(l.closedAt)}>
@@ -2869,6 +3450,12 @@ function StatusLinesBlock({
                       </span>
                     ) : (
                       <>
+                        {isSold ? (
+                          <span className="inline-flex items-center gap-1.5 rounded-full border border-white/15 px-2 py-0.5 text-[10px] font-semibold whitespace-nowrap text-slate-200" title="Independent sale — sold another way, not an eBay order">
+                            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-500" />
+                            Independent
+                          </span>
+                        ) : null}
                         {isReturn ? (
                           <button
                             type="button"
@@ -3079,7 +3666,7 @@ function MissingList({ funnel, rows, onFound, onDelete, busy }: { funnel: (col: 
             <tr>
               <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Branch{funnel("Branch")}</span></th>
               <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Part No{funnel("Part No")}</span></th>
-              <th className="px-3 py-2 text-right"><span className="inline-flex items-center gap-1 w-full justify-end">Qty{funnel("Qty")}</span></th>
+              <th className="px-3 py-2 text-center"><span className="inline-flex w-full items-center justify-center gap-1">Qty{funnel("Qty")}</span></th>
               <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Description{funnel("Description")}</span></th>
               <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Stored At{funnel("Stored At")}</span></th>
               <th className="px-3 py-2 text-left"><span className="inline-flex items-center gap-1">Note{funnel("Note")}</span></th>
@@ -3093,7 +3680,7 @@ function MissingList({ funnel, rows, onFound, onDelete, busy }: { funnel: (col: 
               <tr key={m.id} className={`border-t border-white/5 hover:bg-white/5 ${m.foundAt ? "opacity-70" : ""}`}>
                 <td className="px-3 py-2 whitespace-nowrap">{m.branch}</td>
                 <td className="px-3 py-2 font-mono">{m.partNo}</td>
-                <td className="px-3 py-2 text-right font-semibold">{m.quantity}</td>
+                <td className="px-3 py-2 text-center font-semibold">{m.quantity}</td>
                 <td className="px-3 py-2">{m.description || "—"}</td>
                 <td className="px-3 py-2">
                   {m.storageLocation ? (
@@ -3790,17 +4377,27 @@ function DeleteConfirmDialog({ message, onAnswer }: { message: string; onAnswer:
 
 type StockSummaryRow = { branch: string; units: number; parts: number; value: number; noCost: number; onEbay: number; soldUnits: number; soldEarnings: number; soldProfit: number; soldNoCost: number; missing: number; slow: number; slowUnits: number };
 
+/** Chrome only opens a date / month field's calendar from its small icon —
+ *  this opens it from a click anywhere on the field (no-op where unsupported). */
+const openNativePicker = (e: { currentTarget: HTMLInputElement }) => {
+  try {
+    (e.currentTarget as HTMLInputElement & { showPicker?: () => void }).showPicker?.();
+  } catch {
+    /* not allowed here — the icon still works */
+  }
+};
+
 /** Cards at the top of Truck Stock (follow the branch filter), with an optional per-branch table. */
 function StockSummaryCards({
-  summary, hasCost, showBranches, onToggleBranches, onView, onSlow, branchFilter, soldRange, onSoldRange, soldFrom, soldTo, onSoldFrom, onSoldTo,
+  summary, hasCost, showBranches, onToggleBranches, onView, onSlow, branchFilter, soldMonth, onSoldMonth, soldFrom, soldTo, onSoldFrom, onSoldTo,
 }: {
-  soldRange: string;
-  onSoldRange: (v: string) => void;
+  soldMonth: string;
+  onSoldMonth: (v: string) => void;
   soldFrom: string;
   soldTo: string;
   onSoldFrom: (v: string) => void;
   onSoldTo: (v: string) => void;
-  summary: { list: StockSummaryRow[]; total: StockSummaryRow; monthLabel: string };
+  summary: { list: StockSummaryRow[]; total: StockSummaryRow; monthLabel: string; listedNoStock: number };
   hasCost: boolean;
   showBranches: boolean;
   onToggleBranches: () => void;
@@ -3825,28 +4422,29 @@ function StockSummaryCards({
       {note ? <span className="mt-0.5 text-[10px] leading-snug text-slate-500">{note}</span> : null}
     </button>
   );
+  const soldDates = !!(soldFrom || soldTo);
   return (
     <div className="space-y-2 rounded-xl border border-white/10 bg-white/5 p-3">
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-xs font-semibold text-slate-300">Summary · {scope}</span>
         <div className="ml-auto flex flex-wrap items-center gap-1.5 text-xs" title="Date range for Sold (units, eBay earnings, profit). The other cards are what's there right now.">
-          <span className="text-slate-400">Sold:</span>
-          <select value={soldRange} onChange={(e) => onSoldRange(e.target.value)} className="rounded border border-white/15 bg-slate-950 px-2 py-1 text-white focus:outline-none focus:border-blue-500">
-            <option value="today">Today</option>
-            <option value="7d">Last 7 days</option>
-            <option value="30d">Last 30 days</option>
-            <option value="month">This month</option>
-            <option value="last-month">Last month</option>
-            <option value="year">This year</option>
-            <option value="all">All time</option>
-            <option value="custom">Custom…</option>
-          </select>
-          {soldRange === "custom" ? (
-            <>
-              <input type="date" value={soldFrom} onChange={(e) => onSoldFrom(e.target.value)} className="rounded border border-white/15 bg-slate-950 px-2 py-1 text-white [color-scheme:dark] focus:outline-none focus:border-blue-500" />
-              <span className="text-slate-500">to</span>
-              <input type="date" value={soldTo} onChange={(e) => onSoldTo(e.target.value)} className="rounded border border-white/15 bg-slate-950 px-2 py-1 text-white [color-scheme:dark] focus:outline-none focus:border-blue-500" />
-            </>
+          <span className="text-slate-400">Sold in</span>
+          <input
+            type="month"
+            value={soldMonth}
+            onChange={(e) => { onSoldMonth(e.target.value); onSoldFrom(""); onSoldTo(""); }}
+            onClick={openNativePicker}
+            title={soldDates ? "Not used while From / To dates are set — pick a month to go back to it" : "Month for the Sold numbers"}
+            className={`rounded border border-white/15 bg-slate-950 px-2 py-1 text-white [color-scheme:dark] focus:outline-none focus:border-blue-500${soldDates ? " opacity-40" : ""}`}
+          />
+          <span className="text-slate-500">or</span>
+          <input type="date" value={soldFrom} max={soldTo || undefined} onChange={(e) => onSoldFrom(e.target.value)} onClick={openNativePicker} title="From (empty = from the start)" className="rounded border border-white/15 bg-slate-950 px-2 py-1 text-white [color-scheme:dark] focus:outline-none focus:border-blue-500" />
+          <span className="text-slate-500">to</span>
+          <input type="date" value={soldTo} min={soldFrom || undefined} onChange={(e) => onSoldTo(e.target.value)} onClick={openNativePicker} title="To (empty = today)" className="rounded border border-white/15 bg-slate-950 px-2 py-1 text-white [color-scheme:dark] focus:outline-none focus:border-blue-500" />
+          {soldDates ? (
+            <button type="button" onClick={() => { onSoldFrom(""); onSoldTo(""); }} className="text-blue-300 hover:underline" title="Clear the dates and go back to the month">
+              Clear dates
+            </button>
           ) : null}
         </div>
         <button type="button" onClick={onToggleBranches} className="inline-flex items-center gap-1 text-xs text-blue-300 hover:underline">
@@ -3864,14 +4462,23 @@ function StockSummaryCards({
           "border-white/10",
           hasCost ? "Qty × Cost per unit, for rows with a cost entered" : "Run migration 0504 to add Cost",
         )}
-        {card("On eBay · now", `${n(t.onEbay)} units`, "Listed on Parts Daily Report eBay", () => onView("ebay"), "border-violet-400/30")}
+        {card(
+          "On eBay · now",
+          `${n(t.onEbay)} units`,
+          summary.listedNoStock ? `+${n(summary.listedNoStock)} listed with no stock row` : "Units on Listed listings (eBay page)",
+          () => onView("ebay"),
+          summary.listedNoStock ? "border-amber-400/50" : "border-violet-400/30",
+          summary.listedNoStock
+            ? `${n(t.onEbay)} listed units are on Truck Stock rows. ${n(summary.listedNoStock)} more are Listed on the eBay page with nothing on Truck Stock behind them (no row for that part at that branch, or more listed than the row has). On the eBay page → Listings they show "Not in Truck Stock" / "Not at <branch>": fix the listing's branch or Part #, or the Truck Stock row. Units, not listings.`
+            : "Units, not listings — the eBay page's Active Listings card counts listings (one listing can have several units).",
+        )}
         {card(
           `Sold · ${summary.monthLabel}`,
           `${n(t.soldUnits)} units`,
           t.soldEarnings ? `${money(t.soldEarnings)} eBay earnings${hasCost && t.soldProfit ? ` · ${money(t.soldProfit)} profit` : ""}` : "No eBay earnings yet",
           () => onView("sold"),
           "border-emerald-400/30",
-          hasCost && t.soldNoCost ? `Profit leaves out ${t.soldNoCost} sale(s) whose part has no cost` : undefined,
+          ["eBay earnings = Shipped eBay orders, by Order Date. The eBay page's Total Earnings also adds Pending orders and takes off returns / refunds.", hasCost && t.soldNoCost ? `Profit leaves out ${t.soldNoCost} sale(s) whose part has no cost.` : ""].filter(Boolean).join(" "),
         )}
         {card("Missing · now", `${n(t.missing)} units`, "Open, not found yet", () => onView("missing"), t.missing ? "border-orange-400/40" : "border-white/10")}
         {card("Slow parts · now", `${n(t.slowUnits)} units`, `${n(t.slow)} rows: 90+ days, not on eBay`, onSlow, t.slow ? "border-amber-400/40" : "border-white/10", "Click to list them: on the shelf 90+ days and not listed on eBay")}

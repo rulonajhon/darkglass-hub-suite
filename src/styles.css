@@ -15258,3 +15258,8 @@ button.home-attn:focus-visible { outline: 2px solid var(--tone); outline-offset:
 :root[data-low-device="on"]:not([data-theme="light"]) .glass-panel {
   background: rgb(17 24 39 / 0.92) !important;
 }
+
+/* Truck Stock Other branches / On eBay chips: tinted borders that had no light mapping. */
+:root[data-theme="light"] .border-violet-400\/40 { border-color: rgba(109, 40, 217, 0.45) !important; }
+:root[data-theme="light"] .border-emerald-400\/30 { border-color: rgba(4, 120, 87, 0.45) !important; }
+:root[data-theme="light"] .border-amber-400\/50 { border-color: rgba(180, 83, 9, 0.5) !important; }
