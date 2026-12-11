@@ -17264,6 +17264,22 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
     }
   };
 
+  // Insert CV on a candidate that has none (Hiring table's CV column) — same
+  // upload as the Add Candidate form's "Upload CV".
+  const [uploadingCvId, setUploadingCvId] = useState<string | null>(null);
+  const handleInsertCv = async (c: Candidate, file: File) => {
+    setUploadingCvId(c.id);
+    try {
+      await uploadCandidateCv(c.id, c.companyId, file);
+      void logActivity({ action: "candidate_cv_added", targetType: "candidate", targetId: c.id, targetLabel: c.name });
+      await loadCandidates();
+    } catch (err) {
+      setError(`Couldn't add ${c.name}'s CV: ${err instanceof Error ? err.message : "unknown error"}`);
+    } finally {
+      setUploadingCvId(null);
+    }
+  };
+
   const handleViewCv = async (cvPath: string) => {
     try {
       const url = await getCandidateCvUrl(cvPath);
@@ -20887,7 +20903,23 @@ export function ReportHRDaily({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef 
                     <td className="px-4 py-3">
                       {c.cvPath ? (
                         <button onClick={() => handleViewCv(c.cvPath!)} className="text-blue-400 hover:text-blue-300 text-xs underline">View CV</button>
-                      ) : <span className="text-muted-foreground text-xs">—</span>}
+                      ) : uploadingCvId === c.id ? (
+                        <span className="text-muted-foreground text-xs">Uploading…</span>
+                      ) : (
+                        <label className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap text-xs text-muted-foreground hover:text-blue-300" title={`Upload ${c.name}'s CV (PDF or Word)`}>
+                          <Paperclip className="h-3 w-3 shrink-0" /> Insert CV
+                          <input
+                            type="file"
+                            accept=".pdf,.doc,.docx"
+                            className="hidden"
+                            onChange={(e) => {
+                              const file = e.target.files?.[0];
+                              e.target.value = "";
+                              if (file) void handleInsertCv(c, file);
+                            }}
+                          />
+                        </label>
+                      )}
                     </td>
                     )}
                     {isHiringColVisible("documentVerified") && (

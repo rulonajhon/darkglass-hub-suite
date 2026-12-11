@@ -9,6 +9,7 @@ export const ACTIVITY_ACTION_LABELS: Record<string, string> = {
   candidate_attempt_logged: "Logged call/text attempt",
   candidate_deleted: "Deleted candidate",
   candidate_cv_forwarded: "Forwarded CV",
+  candidate_cv_added: "Added CV",
   candidate_email_sent: "Emailed candidate",
   hiring_gmail_disconnected: "Disconnected a Hiring Gmail",
   hiring_gmail_shared: "Shared a Hiring Gmail with HR",
