@@ -4,7 +4,10 @@ import {
   buildStockItems,
   DEFAULT_STOCK_SETTINGS,
   findHeaderRow,
-  importDedupeKey,
+  checkImportRows,
+  importDupBase,
+  isCutByExcel,
+  longNumberText,
   leftStockAs,
   mapAhsStockPart,
   monthSummary,
@@ -211,9 +214,8 @@ describe("import", () => {
     expect(rows).toHaveLength(3);
     expect(rows[0]).toMatchObject({ claim: "claim_000111222333", partNo: "EBG61305805", supplier: "UED", orderDate: "2026-12-15", shipDate: "2026-12-16", dueDate: "2027-01-14", trackingNo: "552774328610", qty: 1, price: null });
     expect(rows[2].trackingNo).toBe("386961584371386000000000");
-    // The same line twice → same key (skipped on save).
-    expect(importDedupeKey("SquareTrade", rows[0])).toBe(importDedupeKey("SquareTrade", rows[1]));
-    expect(importDedupeKey("SquareTrade", rows[0])).not.toBe(importDedupeKey("SquareTrade", rows[2]));
+    // The same line twice (same tracking #) → the 2nd is skipped.
+    expect(checkImportRows("SquareTrade", rows, [], new Set()).map((c) => [c.result, c.sameAsLine])).toEqual([["new", null], ["twice", 4], ["new", null]]);
   });
 
   it("ticket candidates: SquareTrade claim digits, PO # with branch / line endings dropped", () => {
@@ -290,5 +292,102 @@ describe("usage, ordered despite stock, this month", () => {
     expect(leftStockAs("RA- DMG")).toBe("returned");
     expect(leftStockAs("returned")).toBe("returned");
     expect(leftStockAs("Part Ready")).toBe("other");
+  });
+});
+
+describe("import duplicates", () => {
+  type R = { line: number; claim: string; partNo: string; orderDate: string | null; shipDate: string | null; trackingNo: string };
+  const row = (line: number, claim: string, partNo: string, orderDate: string | null, trackingNo = "", shipDate: string | null = null): R => ({ line, claim, partNo, orderDate, shipDate, trackingNo });
+  const savedOf = (rows: R[], distributor: "Marcone" | "Encompass" | "SquareTrade" = "SquareTrade") =>
+    rows.map((r) => ({ distributor, claimNo: r.claim, partNo: r.partNo, orderDate: r.orderDate, shipDate: r.shipDate, trackingNo: r.trackingNo }));
+  /** Upload `rows` on top of `saved`: what's new, and the keys they'd be saved with. */
+  const upload = (rows: R[], saved: R[] = [], keys: string[] = [], dist: "Marcone" | "Encompass" | "SquareTrade" = "SquareTrade", savedDist: "Marcone" | "Encompass" | "SquareTrade" = "SquareTrade") =>
+    checkImportRows(dist, rows, savedOf(saved, savedDist), new Set(keys));
+  const file = [
+    row(4, "claim_034222094134", "WR55X10942", "2026-12-01", "552774328610"),
+    row(5, "claim_034222094134", "WR55X10942", "2026-12-01", "552774328999"), // 2nd shipment of the same part
+    row(6, "claim_034222094555", "EBG61305805", "2026-12-02", "386961584371386000000000"), // cut by Excel
+  ];
+
+  it("Excel's long numbers read the same from .xlsx and .csv", () => {
+    expect(longNumberText(3.86961584371386e23)).toBe("386961584371386000000000");
+    expect(longNumberText("3.86961584371386E+23")).toBe("386961584371386000000000");
+    expect(longNumberText("386961584371386000000000")).toBe("386961584371386000000000");
+    expect(longNumberText("552774328610")).toBe("552774328610");
+    expect(longNumberText(552774328610)).toBe("552774328610");
+    expect(longNumberText("1Z999AA10123456784")).toBe("1Z999AA10123456784");
+    expect(isCutByExcel("386961584371386000000000")).toBe(true);
+    expect(isCutByExcel("9400111899223100000123")).toBe(false);
+    expect(isCutByExcel("552774328610")).toBe(false);
+  });
+
+  it("claim / part # written differently is the same part", () => {
+    const a = importDupBase({ claim: "claim_034222094134", partNo: "WR55X10942", orderDate: "2026-12-01", shipDate: null });
+    expect(importDupBase({ claim: "034222094134", partNo: "wr55x-10942", orderDate: "2026-12-01", shipDate: null })).toBe(a);
+    expect(importDupBase({ claim: "34222094134", partNo: "WR55X 10942", orderDate: "2026-12-01", shipDate: null })).toBe(a);
+    expect(importDupBase({ claim: "034222094134", partNo: "WR55X10942", orderDate: "2026-12-02", shipDate: null })).not.toBe(a);
+  });
+
+  it("first upload: every part is new, the 2nd shipment too, each with its own key", () => {
+    const c = upload(file);
+    expect(c.map((x) => x.result)).toEqual(["new", "new", "new"]);
+    expect(new Set(c.map((x) => x.key)).size).toBe(3);
+    expect(c[1]).toMatchObject({ sameAsLine: 4, unsure: false });
+  });
+
+  it("the same file again adds nothing", () => {
+    const keys = upload(file).map((x) => x.key!);
+    expect(upload(file, file, keys).map((x) => x.result)).toEqual(["saved", "saved", "saved"]);
+  });
+
+  it("the .xlsx copy (tracking #s turned into 3.86E+23) adds nothing", () => {
+    const xlsx = file.map((r) => ({ ...r, trackingNo: longNumberText(r.trackingNo === "386961584371386000000000" ? 3.86961584371386e23 : r.trackingNo) }));
+    expect(upload(xlsx, file).map((x) => x.result)).toEqual(["saved", "saved", "saved"]);
+  });
+
+  it("a later export with tracking #s filled in, or rows in another order, adds nothing", () => {
+    const first = file.map((r) => ({ ...r, trackingNo: "" }));
+    expect(upload(file, first).map((x) => x.result)).toEqual(["saved", "saved", "saved"]);
+    expect(upload([...file].reverse(), file).map((x) => x.result)).toEqual(["saved", "saved", "saved"]);
+  });
+
+  it("uploaded under the wrong distributor: already saved, and says which", () => {
+    const c = upload(file, file, [], "SquareTrade", "Marcone");
+    expect(c.map((x) => [x.result, x.savedAs])).toEqual([["saved", "Marcone"], ["saved", "Marcone"], ["saved", "Marcone"]]);
+  });
+
+  it("a 3rd shipment, or a re-order on another day, is new; a returned one dropped from the file doesn't hide it", () => {
+    const keys = upload(file).map((x) => x.key!);
+    const third = row(7, "claim_034222094134", "WR55X10942", "2026-12-01", "552774328777");
+    const reorder = row(8, "claim_034222094134", "WR55X10942", "2026-12-20", "552774300000");
+    const c = upload([...file, third, reorder], file, keys);
+    expect(c.map((x) => x.result)).toEqual(["saved", "saved", "saved", "new", "new"]);
+    expect(keys).not.toContain(c[3].key);
+    // Next week: the first shipment went back and is off the file; the 3rd one is still new.
+    expect(upload([file[1], third], file, keys).map((x) => x.result)).toEqual(["saved", "new"]);
+  });
+
+  it("the same row twice in a file is skipped unless added anyway; once saved, both read as saved", () => {
+    const twin = row(9, "claim_034222094134", "WR55X10942", "2026-12-01", "552774328610");
+    expect(upload([file[0], twin]).map((x) => x.result)).toEqual(["new", "twice"]);
+    const added = upload([file[0], twin], [], [], "SquareTrade", "SquareTrade");
+    const both = checkImportRows("SquareTrade", [file[0], twin], [], new Set(), new Set([9]));
+    expect(both.map((x) => x.result)).toEqual(["new", "new"]);
+    expect(added[0].key).not.toBe(both[1].key);
+    expect(upload([file[0], twin], [file[0], twin], both.map((x) => x.key!)).map((x) => x.result)).toEqual(["saved", "saved"]);
+  });
+
+  it("same claim, part and date with no tracking # to tell apart: counted twice, flagged", () => {
+    const a = row(10, "SA-4814213-MG", "WR55X10942", null, "", "2026-12-05");
+    const b = row(11, "SA-4814213-MG", "WR55X10942", null, "", "2026-12-05");
+    const c = upload([a, b]);
+    expect(c.map((x) => [x.result, x.unsure])).toEqual([["new", false], ["new", true]]);
+    expect(upload([a, b], [a, b], c.map((x) => x.key!)).map((x) => x.result)).toEqual(["saved", "saved"]);
+  });
+
+  it("a new key never takes one already in the database", () => {
+    const base = importDupBase(file[0]);
+    const c = upload([file[0]], [], [`${base}|1`, `${base}|2`]);
+    expect(c[0].key).toBe(`${base}|3`);
   });
 });

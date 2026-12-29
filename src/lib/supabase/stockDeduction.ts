@@ -115,7 +115,7 @@ export interface StockPageData {
   ahsStatusOnFileTickets: Map<string, string>;
   decisions: Map<string, StockDecision>;
   imports: StockImport[];
-  /** dedupe_key of every saved file row — a re-upload skips these. */
+  /** dedupe_key of every saved file row — a new row never takes one of these (see checkImportRows). */
   savedDedupeKeys: Set<string>;
   tablesMissing: boolean;
 }
@@ -152,6 +152,8 @@ export async function loadStockPageData(): Promise<StockPageData> {
   ]);
 
   const importRows = importRowRecords.map(mapImportRow);
+  const rowsPerImport = new Map<string, number>();
+  for (const r of importRows) rowsPerImport.set(r.importId, (rowsPerImport.get(r.importId) ?? 0) + 1);
   const ticketIds = [...new Set(importRows.map((r) => r.ticketId).filter(Boolean))] as string[];
   const ahsKeysOnFileTickets = new Set<string>();
   const ahsStatusOnFileTickets = new Map<string, string>();
@@ -179,8 +181,9 @@ export async function loadStockPageData(): Promise<StockPageData> {
       fileName: r.file_name ?? "",
       columnMap: (r.column_map ?? {}) as ColumnMap,
       rowCount: r.row_count ?? 0,
-      addedCount: r.added_count ?? 0,
-      skippedCount: r.skipped_count ?? 0,
+      // The parts really saved (the database may have refused some as already saved).
+      addedCount: tablesMissing ? r.added_count ?? 0 : rowsPerImport.get(r.id) ?? 0,
+      skippedCount: tablesMissing ? r.skipped_count ?? 0 : Math.max(0, (r.row_count ?? 0) - (rowsPerImport.get(r.id) ?? 0)),
       uploadedByName: r.uploaded_by_name ?? null,
       uploadedAt: r.uploaded_at,
     })),
@@ -325,7 +328,11 @@ export interface NewImportRow {
   dedupe_key: string;
 }
 
-/** Saves the upload and its new rows; rows already saved (same dedupe key) are skipped by the database too. */
+/**
+ * Saves the upload and its new rows; a row whose key is already saved (someone
+ * uploaded the same file a moment ago) is refused by the database. Returns how
+ * many were really added — an upload that added nothing is removed again.
+ */
 export async function createStockImport(input: {
   distributor: StockDistributor;
   fileName: string;
@@ -334,7 +341,7 @@ export async function createStockImport(input: {
   skippedCount: number;
   rows: NewImportRow[];
   by: { profileId: string | null; name: string | null };
-}): Promise<string> {
+}): Promise<{ importId: string; added: number }> {
   const { data, error } = await supabase
     .from("stock_deduction_imports")
     .insert({
@@ -351,15 +358,18 @@ export async function createStockImport(input: {
     .single();
   if (error) throw new Error(error.message);
   const importId = data.id as string;
+  let added = 0;
   for (let i = 0; i < input.rows.length; i += 500) {
     const chunk = input.rows.slice(i, i + 500).map((r) => ({ ...r, import_id: importId, distributor: input.distributor }));
-    const { error: rowErr } = await supabase.from("stock_deduction_import_rows").upsert(chunk, { onConflict: "company_id,dedupe_key", ignoreDuplicates: true });
+    const { data: inserted, error: rowErr } = await supabase.from("stock_deduction_import_rows").upsert(chunk, { onConflict: "company_id,dedupe_key", ignoreDuplicates: true }).select("id");
     if (rowErr) {
       await supabase.from("stock_deduction_imports").delete().eq("id", importId);
       throw new Error(rowErr.message);
     }
+    added += inserted?.length ?? 0;
   }
-  return importId;
+  if (!added) await supabase.from("stock_deduction_imports").delete().eq("id", importId);
+  return { importId, added };
 }
 
 /** Undo an upload: its rows (and their decisions) go with it. */

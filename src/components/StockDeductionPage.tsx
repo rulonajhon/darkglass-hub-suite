@@ -28,7 +28,8 @@ import {
   findHeaderRow,
   IMPORT_FIELDS,
   IMPORT_ROW_STATUSES,
-  importDedupeKey,
+  checkImportRows,
+  isCutByExcel,
   orderedDespiteStock,
   PART_RETURN_PICKED_KEY,
   stockDistributorOf,
@@ -42,6 +43,7 @@ import {
   usageByPartAndLocation,
   type ColumnMap,
   type ImportField,
+  type ImportRowCheck,
   type ImportRowStatus,
   type MonthRow,
   type ParsedImportRow,
@@ -728,15 +730,15 @@ function MonthTab({ rows, startDate, goalPct, onDownload }: { rows: MonthRow[]; 
 
 // ── Import ─────────────────────────────────────────────────────────────────
 
-interface PreviewRow extends ParsedImportRow {
+interface MatchedRow extends ParsedImportRow {
   ticketId: string | null;
   ticketNo: string | null;
   location: string;
   dueShown: string | null;
   dueComputed: boolean;
-  result: "new" | "saved" | "twice" | "nopart";
-  key: string;
 }
+
+type PreviewRow = MatchedRow & ImportRowCheck;
 
 function ImportTab({
   data,
@@ -765,7 +767,15 @@ function ImportTab({
   const [sheetRows, setSheetRows] = useState<unknown[][] | null>(null);
   const [headerRow, setHeaderRow] = useState(0);
   const [map, setMap] = useState<ColumnMap>({});
-  const [preview, setPreview] = useState<PreviewRow[] | null>(null);
+  const [matched, setMatched] = useState<MatchedRow[] | null>(null);
+  /** Lines that look like the same row twice but the user said to add. */
+  const [addAnyway, setAddAnyway] = useState<Set<number>>(new Set());
+  const setPreview = (v: null) => { setMatched(v); setAddAnyway(new Set()); };
+  const preview = useMemo<PreviewRow[] | null>(() => {
+    if (!matched) return null;
+    const checks = checkImportRows(distributor, matched, data.importRows, data.savedDedupeKeys, addAnyway);
+    return matched.map((r, i) => ({ ...r, ...checks[i] }));
+  }, [matched, distributor, data.importRows, data.savedDedupeKeys, addAnyway]);
   const [busy, setBusy] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<"" | ImportRowStatus>("");
 
@@ -813,18 +823,15 @@ function ImportTab({
       const parsed = parseImportRows(sheetRows, headerRow, map);
       const candidates = parsed.flatMap((r) => ticketCandidates(r.claim));
       const found = await findTicketsByNumbers(candidates);
-      const seen = new Set<string>();
-      const out: PreviewRow[] = parsed.map((r) => {
+      const out: MatchedRow[] = parsed.map((r) => {
         const hit = ticketCandidates(r.claim).find((c) => found.has(c));
         const t = hit ? found.get(hit)! : null;
-        const key = importDedupeKey(distributor, r);
-        const result: PreviewRow["result"] = !r.partNo ? "nopart" : data.savedDedupeKeys.has(key) ? "saved" : seen.has(key) ? "twice" : "new";
-        if (r.partNo) seen.add(key);
         const base = distributor === "SquareTrade" ? r.orderDate ?? r.shipDate : r.shipDate ?? r.orderDate;
         const dueShown = r.dueDate ?? (base ? addDays(base, settings.days[distributor]) : null);
-        return { ...r, ticketId: t?.id ?? null, ticketNo: hit ?? null, location: t?.location ?? "", dueShown, dueComputed: !r.dueDate && !!dueShown, result, key };
+        return { ...r, ticketId: t?.id ?? null, ticketNo: hit ?? null, location: t?.location ?? "", dueShown, dueComputed: !r.dueDate && !!dueShown };
       });
-      setPreview(out);
+      setMatched(out);
+      setAddAnyway(new Set());
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -834,7 +841,7 @@ function ImportTab({
 
   const save = async () => {
     if (!preview) return;
-    const fresh = preview.filter((r) => r.result === "new");
+    const fresh = preview.filter((r) => r.result === "new" && r.key);
     setBusy("Saving…");
     onError(null);
     try {
@@ -853,13 +860,18 @@ function ImportTab({
         qty: r.qty,
         price: r.price,
         core_charged: r.coreCharged || null,
-        dedupe_key: r.key,
+        dedupe_key: r.key!,
       }));
-      await createStockImport({ distributor, fileName, columnMap: map, rowCount: preview.length, skippedCount: preview.length - fresh.length, rows, by });
+      const { added } = await createStockImport({ distributor, fileName, columnMap: map, rowCount: preview.length, skippedCount: preview.length - fresh.length, rows, by });
       setPreview(null);
       setSheetRows(null);
       setFileName("");
-      onSaved(`Saved ${fresh.length} part${fresh.length === 1 ? "" : "s"} from ${fileName}${preview.length - fresh.length ? ` (${preview.length - fresh.length} skipped)` : ""}. Set each one's status below.`);
+      const skipped = preview.length - added;
+      onSaved(
+        added
+          ? `Saved ${added} part${added === 1 ? "" : "s"} from ${fileName}${skipped ? ` (${skipped} skipped)` : ""}.${added < fresh.length ? ` ${fresh.length - added} had just been saved by someone else.` : ""} Set each one's status below.`
+          : `Nothing new in ${fileName} — someone saved these parts a moment ago.`,
+      );
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -899,7 +911,47 @@ function ImportTab({
       .sort((a, b) => String(a.dueDate ?? "9999").localeCompare(String(b.dueDate ?? "9999")) || a.partNo.localeCompare(b.partNo));
   }, [data.importRows, distributorFilter, statusFilter, search]);
 
-  const counts = preview ? { new: preview.filter((r) => r.result === "new").length, saved: preview.filter((r) => r.result === "saved").length, twice: preview.filter((r) => r.result === "twice").length, nopart: preview.filter((r) => r.result === "nopart").length, noTicket: preview.filter((r) => !r.ticketId).length } : null;
+  const counts = preview
+    ? {
+        new: preview.filter((r) => r.result === "new").length,
+        saved: preview.filter((r) => r.result === "saved").length,
+        twice: preview.filter((r) => r.result === "twice").length,
+        nopart: preview.filter((r) => r.result === "nopart").length,
+        noTicket: preview.filter((r) => !r.ticketId).length,
+        cutTracking: preview.filter((r) => isCutByExcel(r.trackingNo)).length,
+        unsure: preview.filter((r) => r.result === "new" && r.unsure).length,
+      }
+    : null;
+  const toggleAddAnyway = (line: number) =>
+    setAddAnyway((prev) => {
+      const next = new Set(prev);
+      if (next.has(line)) next.delete(line);
+      else next.add(line);
+      return next;
+    });
+  const resultCell = (r: PreviewRow) => {
+    const same = r.sameAsLine ? ` line ${r.sameAsLine}` : "";
+    if (r.result === "nopart") return <span className="sd-red">No part #</span>;
+    if (r.result === "saved") return <>Already saved{r.savedAs ? <span className="sd-amber"> (as {r.savedAs})</span> : null}</>;
+    if (r.result === "twice")
+      return (
+        <label className="inline-flex items-center gap-1.5" title="Same claim, part #, date and tracking # as an earlier row in this file — skipped unless you tick it.">
+          <input type="checkbox" checked={false} onChange={() => toggleAddAnyway(r.line)} /> Same as{same} — add anyway
+        </label>
+      );
+    return (
+      <>
+        <span className="sd-green">New</span>
+        {addAnyway.has(r.line) ? (
+          <label className="inline-flex items-center gap-1.5 ml-2">
+            <input type="checkbox" checked onChange={() => toggleAddAnyway(r.line)} /> added anyway
+          </label>
+        ) : r.sameAsLine ? (
+          <span className={r.unsure ? "sd-amber" : "sd-note"}> · another one of{same}{r.unsure ? " (no tracking # to tell them apart)" : " (other tracking #)"}</span>
+        ) : null}
+      </>
+    );
+  };
 
   if (data.tablesMissing) {
     return <div className="glass-panel sd-panel"><p className="sd-note">Import needs migration 0538 to be run first.</p></div>;
@@ -963,6 +1015,21 @@ function ImportTab({
               )}
             </div>
             {preview && (
+              <p className="sd-note mb-2">
+                A part counts as already saved when the same claim, part # and order date (ship date if there's none) was uploaded before — as .csv or .xlsx, with or without tracking #s, under any distributor. Two rows with the same claim, part # and date are two parts when their tracking #s differ.
+              </p>
+            )}
+            {counts && counts.cutTracking > 0 && (
+              <p className="sd-amber text-sm mb-2">
+                {counts.cutTracking} tracking # {counts.cutTracking === 1 ? "was" : "were"} cut short by Excel (only the first 15 digits are real, zeros after). {counts.cutTracking === 1 ? "It isn't" : "They aren't"} used to tell parts apart. To keep the full numbers, download the file again and upload the .csv without opening it in Excel.
+              </p>
+            )}
+            {counts && counts.unsure > 0 && (
+              <p className="sd-amber text-sm mb-2">
+                {counts.unsure} new part{counts.unsure === 1 ? " has" : "s have"} the same claim, part # and date as another row and no tracking # to tell them apart — counted as {counts.unsure === 1 ? "another part" : "other parts"}. Check {counts.unsure === 1 ? "it" : "them"} after saving.
+              </p>
+            )}
+            {preview && (
               <div className="sd-wrap" style={{ maxHeight: 420, overflowY: "auto" }}>
                 <table className="sd-table">
                   <thead>
@@ -983,7 +1050,7 @@ function ImportTab({
                         <td>{r.trackingNo || "—"}</td>
                         <td className="num">{r.qty}</td>
                         <td className="num">{r.price != null ? money2(r.price) : "—"}</td>
-                        <td>{r.result === "new" ? <span className="sd-green">New</span> : r.result === "saved" ? "Already saved" : r.result === "twice" ? "Twice in file" : <span className="sd-red">No part #</span>}</td>
+                        <td>{resultCell(r)}</td>
                       </tr>
                     ))}
                   </tbody>

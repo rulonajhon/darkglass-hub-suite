@@ -602,6 +602,31 @@ function cellText(v: unknown): string {
   return String(v).trim();
 }
 
+/**
+ * Tracking / invoice #s. Excel keeps only 15 digits of a long number and shows it
+ * as 3.86961584371386E+23; written out the way a CSV saved from Excel has it
+ * ("386961584371386000000000"), so the .xlsx and .csv copies of a file read the same.
+ */
+export function longNumberText(v: unknown): string {
+  const full = (n: number) => {
+    const [mantissa, exp] = n.toExponential(14).split("e");
+    const digits = mantissa.replace(".", "");
+    return digits + "0".repeat(Math.max(0, Number(exp) + 1 - digits.length));
+  };
+  if (typeof v === "number" && Number.isFinite(v) && v >= 1e15) return full(v);
+  const s = cellText(v);
+  if (/^\d(\.\d+)?e\+?\d+$/i.test(s)) {
+    const n = Number(s);
+    if (Number.isFinite(n) && n >= 1e15) return full(n);
+  }
+  return s;
+}
+
+/** A long number Excel cut to its first 15 digits (zeros after) — the real one can't be read from the file. */
+export function isCutByExcel(value: string): boolean {
+  return /^\d{16,}$/.test(value) && /^0+$/.test(value.slice(15));
+}
+
 /** Data rows (after the header row) → parsed rows; rows with nothing in them are dropped. */
 export function parseImportRows(rows: unknown[][], headerRow: number, map: ColumnMap): ParsedImportRow[] {
   const headers = (rows[headerRow] ?? []).map((h) => String(h ?? ""));
@@ -621,11 +646,11 @@ export function parseImportRows(rows: unknown[][], headerRow: number, map: Colum
       partNo: cellText(get(r, "partNo")).toUpperCase(),
       description: cellText(get(r, "description")),
       supplier: cellText(get(r, "supplier")),
-      invoiceNo: cellText(get(r, "invoiceNo")),
+      invoiceNo: longNumberText(get(r, "invoiceNo")),
       orderDate: parseLooseDate(get(r, "orderDate")),
       shipDate: parseLooseDate(get(r, "shipDate")),
       dueDate: parseLooseDate(get(r, "dueDate")),
-      trackingNo: cellText(get(r, "trackingNo")),
+      trackingNo: longNumberText(get(r, "trackingNo")),
       qty: Number.isFinite(qtyNum) && qtyNum > 0 ? qtyNum : 1,
       price: Number.isFinite(priceNum) ? priceNum : null,
       coreCharged: cellText(get(r, "coreCharged")),
@@ -651,9 +676,122 @@ export function ticketCandidates(value: string): string[] {
   return [...new Set(out.filter((s) => s.length >= 4))];
 }
 
-/** Same part from the same file line twice, or a re-upload, → same key. */
-export function importDedupeKey(distributor: StockDistributor, r: Pick<ParsedImportRow, "claim" | "partNo" | "trackingNo" | "invoiceNo" | "orderDate" | "shipDate">): string {
-  return [distributor, r.claim, r.partNo, r.trackingNo || r.invoiceNo, r.orderDate || r.shipDate || ""].map((s) => String(s ?? "").trim().toUpperCase()).join("|");
+// ── Duplicates on import ─────────────────────────────────────────────────
+//
+// A file part is its claim / PO #, part # and order date (ship date when there
+// is none). Not the tracking or invoice # — Excel cuts long ones and they're
+// filled in on a later export — and not the distributor picked, so the same file
+// uploaded again as .csv or .xlsx, later with tracking #s, or under the wrong
+// distributor adds nothing. Two rows with the same claim, part and date are two
+// parts (two shipments) unless their tracking # is the same too.
+
+const dupText = (v: string, stripClaim: boolean) => {
+  let s = String(v ?? "").trim();
+  if (stripClaim) s = s.replace(/^claim[_\s-]*/i, "");
+  s = s.toUpperCase().replace(/[^A-Z0-9]/g, "");
+  return /^\d+$/.test(s) ? s.replace(/^0+(?=\d)/, "") : s;
+};
+
+/** Claim / PO #, part # and date as compared for duplicates ("claim_0341…" = "341…", "WR-55X" = "WR55X"). */
+export function importDupBase(r: { claim: string; partNo: string; orderDate: string | null; shipDate: string | null }): string {
+  return [dupText(r.claim, true), dupText(r.partNo, false), r.orderDate || r.shipDate || ""].join("|");
+}
+
+/** Tracking # as compared: blank when there's none or Excel cut it. */
+function dupTracking(t: string): string {
+  const s = String(t ?? "").trim();
+  return !s || isCutByExcel(s) ? "" : s.toUpperCase().replace(/[^A-Z0-9]/g, "");
+}
+
+/** A saved file part, as the duplicate check reads it. */
+export interface SavedFilePart {
+  distributor: StockDistributor;
+  claimNo: string;
+  partNo: string;
+  orderDate: string | null;
+  shipDate: string | null;
+  trackingNo: string;
+}
+
+export interface ImportRowCheck {
+  /** new = saved by this upload; saved = already on the report; twice = the same row again in this file (skipped); nopart = no part #. */
+  result: "new" | "saved" | "twice" | "nopart";
+  /** Key the new row is saved with (the database refuses a key twice, e.g. two people uploading at once). */
+  key: string | null;
+  /** Already saved, under this other distributor. */
+  savedAs: StockDistributor | null;
+  /** Line of the first row in this file with the same claim, part # and date. */
+  sameAsLine: number | null;
+  /** That other row can't be told apart (tracking # blank or cut by Excel), so this is counted as another part. */
+  unsure: boolean;
+}
+
+/**
+ * Which rows of a file are new. Per claim + part # + date: rows already saved are
+ * matched by tracking # first (when both have a readable one), then by count; only
+ * the rest are new. `addAnyway` = lines the user said to add although they look
+ * like the same row twice.
+ */
+export function checkImportRows(
+  distributor: StockDistributor,
+  rows: Array<Pick<ParsedImportRow, "line" | "claim" | "partNo" | "orderDate" | "shipDate" | "trackingNo">>,
+  saved: SavedFilePart[],
+  savedKeys: Set<string>,
+  addAnyway: Set<number> = new Set(),
+): ImportRowCheck[] {
+  const out: ImportRowCheck[] = rows.map(() => ({ result: "nopart", key: null, savedAs: null, sameAsLine: null, unsure: false }));
+  const savedByBase = new Map<string, Array<{ track: string; distributor: StockDistributor; used: boolean }>>();
+  for (const s of saved) {
+    const base = importDupBase({ claim: s.claimNo, partNo: s.partNo, orderDate: s.orderDate, shipDate: s.shipDate });
+    savedByBase.set(base, [...(savedByBase.get(base) ?? []), { track: dupTracking(s.trackingNo), distributor: s.distributor, used: false }]);
+  }
+  // This file's parts, per claim + part # + date (file order).
+  const units = new Map<string, Array<{ i: number; track: string }>>();
+  rows.forEach((r, i) => {
+    if (!String(r.partNo ?? "").trim()) return;
+    const base = importDupBase(r);
+    const track = dupTracking(r.trackingNo);
+    const group = units.get(base) ?? [];
+    if (track && group.some((u) => u.track === track) && !addAnyway.has(r.line)) {
+      out[i] = { result: "twice", key: null, savedAs: null, sameAsLine: rows[group.find((u) => u.track === track)!.i].line, unsure: false };
+      return;
+    }
+    if (group.length) out[i].sameAsLine = rows[group[0].i].line;
+    out[i].unsure = group.length > 0 && (!track || group.some((u) => !u.track));
+    group.push({ i, track });
+    units.set(base, group);
+  });
+  const used = new Set(savedKeys);
+  for (const [base, group] of units) {
+    const pool = savedByBase.get(base) ?? [];
+    const match = (u: { i: number }, s: { distributor: StockDistributor; used: boolean }) => {
+      s.used = true;
+      out[u.i].result = "saved";
+      out[u.i].savedAs = s.distributor !== distributor ? s.distributor : null;
+    };
+    const open = () => group.filter((u) => out[u.i].result === "nopart");
+    // 1. Same readable tracking #. 2. A readable one vs a saved part saved without one. 3. No readable tracking #: by count.
+    for (const u of open()) { if (!u.track) continue; const s = pool.find((p) => !p.used && p.track === u.track); if (s) match(u, s); }
+    for (const u of open()) { if (!u.track) continue; const s = pool.find((p) => !p.used && !p.track); if (s) match(u, s); }
+    for (const u of open()) { if (u.track) continue; const s = pool.find((p) => !p.used); if (s) match(u, s); }
+    for (const u of open()) {
+      let n = 1;
+      while (used.has(`${base}|${n}`)) n++;
+      used.add(`${base}|${n}`);
+      out[u.i].result = "new";
+      out[u.i].key = `${base}|${n}`;
+    }
+  }
+  // A repeat that was added anyway on an earlier upload is "already saved", not "twice".
+  rows.forEach((r, i) => {
+    if (out[i].result !== "twice") return;
+    const s = (savedByBase.get(importDupBase(r)) ?? []).find((p) => !p.used && p.track === dupTracking(r.trackingNo));
+    if (s) {
+      s.used = true;
+      out[i] = { ...out[i], result: "saved", savedAs: s.distributor !== distributor ? s.distributor : null };
+    }
+  });
+  return out;
 }
 
 // ── Row mapping (page loader + snapshot job) ─────────────────────────────
