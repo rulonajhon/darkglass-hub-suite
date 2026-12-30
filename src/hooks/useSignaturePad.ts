@@ -76,6 +76,16 @@ export function useSignaturePad(options: UseSignaturePadOptions = {}): Signature
   const drawingRef = useRef(false);
   const hasDrawnRef = useRef(false);
 
+  // Load the PDF code now, while the person is still signing — not after
+  // they press Sign. A page opened before a deploy then has it in memory
+  // already; if the pad appears after a deploy, the page reloads now,
+  // before anything is typed, instead of failing once they've signed (see
+  // pdfCapture.ts loadPdfLibraries). Imported here rather than at the top so
+  // this hook doesn't pull pdfCapture into every chunk that uses it.
+  useEffect(() => {
+    void import("@/lib/pdfCapture").then((m) => m.preloadPdfLibraries()).catch(() => undefined);
+  }, []);
+
   const pos = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const c = canvasRef.current!;
     const r = c.getBoundingClientRect();

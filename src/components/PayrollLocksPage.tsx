@@ -45,6 +45,7 @@ import {
   payrollLockAreaLabel,
   payrollLockGroupLabel,
   payrollLockGroupOf,
+  profilesWithPayrollData,
   relockPayrollPeriod,
   reopenPayrollPeriod,
   setPayrollPeriodLock,
@@ -547,6 +548,22 @@ function PeriodRow({ period, lock, groupLabel, now, people, employeePeople, name
   const [extMins, setExtMins] = useState("");
   const [busy, setBusy] = useState(false);
   useEffect(() => { setCutoff(lock ? isoToCentralLocal(lock.lockAt) : ""); }, [lock?.lockAt]);
+  // Deactivated people still on this period's payroll (hours, lines, marks…
+  // dated in it) — "Whose payroll" lists them with the active ones.
+  const whosePeople = lock?.grouped ? employeePeople : people;
+  const [inPayroll, setInPayroll] = useState<Set<string>>(new Set());
+  const [inPayrollLoading, setInPayrollLoading] = useState(false);
+  const deactivatedKey = whosePeople.filter((p) => !p.active).map((p) => p.id).join(",");
+  useEffect(() => {
+    if (!reopening || !deactivatedKey) return;
+    let cancelled = false;
+    setInPayrollLoading(true);
+    profilesWithPayrollData(period.start, period.end, deactivatedKey.split(","))
+      .then((ids) => { if (!cancelled) setInPayroll(ids); })
+      .catch((err) => console.error("payroll locks: deactivated on payroll", err))
+      .finally(() => { if (!cancelled) setInPayrollLoading(false); });
+    return () => { cancelled = true; };
+  }, [reopening, deactivatedKey, period.start, period.end]);
   const resetExtend = () => { setExtending(false); setExtHours(""); setExtMins(""); };
   // Edit = the Reopen form, filled with the running reopen, saved over it.
   const editingRunning = reopening && state.kind === "reopened";
@@ -810,8 +827,10 @@ function PeriodRow({ period, lock, groupLabel, now, people, employeePeople, name
               <PeoplePicker
                 label="Whose payroll"
                 emptyText={lock.grouped ? `All employees on ${groupLabel}` : "All employees"}
-                people={lock.grouped ? employeePeople : people}
+                people={whosePeople}
                 allowDeactivated
+                alwaysShow={inPayroll}
+                alwaysShowNote={inPayrollLoading ? "Checking deactivated people on this payroll…" : inPayroll.size ? `Includes ${inPayroll.size} deactivated ${inPayroll.size === 1 ? "person" : "people"} with pay data in this period` : ""}
                 selected={employees}
                 onChange={setEmployees}
                 nameOf={nameOf}
@@ -896,7 +915,7 @@ function PeriodRow({ period, lock, groupLabel, now, people, employeePeople, name
  * own tick-all), with Select all. Picked people show as chips (a count when
  * many). Empty = everyone.
  */
-function PeoplePicker({ label, emptyText, people: everyone, selected, onChange, nameOf, allowDeactivated = false }: {
+function PeoplePicker({ label, emptyText, people: everyone, selected, onChange, nameOf, allowDeactivated = false, alwaysShow, alwaysShowNote }: {
   label: string;
   emptyText: string;
   people: Person[];
@@ -905,14 +924,20 @@ function PeoplePicker({ label, emptyText, people: everyone, selected, onChange, 
   nameOf: (id: string) => string;
   /** Deactivated people can be picked too (their last payroll may still need fixing) — behind "Show deactivated", or by searching their name. */
   allowDeactivated?: boolean;
+  /** Deactivated people listed with the active ones anyway — still on this period's payroll. */
+  alwaysShow?: ReadonlySet<string>;
+  /** A line under the box about `alwaysShow` ("Includes 2 deactivated…"). */
+  alwaysShowNote?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
   const [showDeactivated, setShowDeactivated] = useState(false);
-  const deactivatedCount = allowDeactivated ? everyone.filter((p) => !p.active).length : 0;
+  const listed = (p: Person) => p.active || (allowDeactivated && !!alwaysShow?.has(p.id));
+  const deactivatedCount = allowDeactivated ? everyone.filter((p) => !listed(p)).length : 0;
   const people = useMemo(
-    () => everyone.filter((p) => p.active || (allowDeactivated && (showDeactivated || q.trim() !== "" || selected.includes(p.id)))),
-    [everyone, allowDeactivated, showDeactivated, q, selected]
+    () => everyone.filter((p) => listed(p) || (allowDeactivated && (showDeactivated || q.trim() !== "" || selected.includes(p.id)))),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [everyone, allowDeactivated, alwaysShow, showDeactivated, q, selected]
   );
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -978,6 +1003,7 @@ function PeoplePicker({ label, emptyText, people: everyone, selected, onChange, 
         )}
         <ChevronDown className="ml-auto h-3.5 w-3.5 text-muted-foreground" />
       </button>
+      {alwaysShowNote && <p className="mt-1 text-[10px] text-amber-300/80">{alwaysShowNote}</p>}
       {open && (
         // In the flow, not absolute: the table's panel scrolls and would clip a popup.
         <div className="mt-1 w-full rounded-md border border-white/10 bg-slate-900 shadow-xl">
@@ -1023,7 +1049,11 @@ function PeoplePicker({ label, emptyText, people: everyone, selected, onChange, 
                     <label key={p.id} className="flex cursor-pointer items-center gap-2 py-1.5 pl-7 pr-3 hover:bg-white/5">
                       <input type="checkbox" checked={picked.has(p.id)} onChange={() => toggle(p.id)} className="accent-amber-500" />
                       <span className="flex-1 min-w-0 truncate">{p.name}</span>
-                      {!p.active && <span className="shrink-0 text-[10px] text-slate-500">deactivated</span>}
+                      {!p.active && (
+                        <span className={`shrink-0 text-[10px] ${alwaysShow?.has(p.id) ? "text-amber-300/80" : "text-slate-500"}`}>
+                          {alwaysShow?.has(p.id) ? "deactivated · on this payroll" : "deactivated"}
+                        </span>
+                      )}
                     </label>
                   ))}
                 </div>

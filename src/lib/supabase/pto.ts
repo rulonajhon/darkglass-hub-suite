@@ -21,6 +21,7 @@ import { createNotification } from "./notifications";
 import { getCompanyUsers } from "./users";
 import { uploadPtoRequestAttachment, deleteAttachmentByUrl } from "@/lib/firebase/storage";
 import { localISODate, todayISO } from "@/lib/localDate";
+import { paysAsTechnician } from "@/lib/roleLabels";
 
 export type PtoType = "vacation" | "sick" | "personal" | "holiday" | "unpaid" | "bereavement";
 
@@ -613,7 +614,7 @@ export function workingDayCount(
   startDate: string,
   endDate: string,
   offDays?: number[] | null,
-  /** Declared company holidays (Holiday Calendar, "YYYY-MM-DD") — PTO can't be filed for them, so they're not counted either. */
+  /** Company holidays already paid for this employee ("YYYY-MM-DD", getPaidHolidayNamesFor) — PTO can't be filed for them, so they're not counted either. */
   holidays?: { has(date: string): boolean } | null,
 ): number {
   return leaveDaysIn(startDate, endDate, offDays, holidays).length;
@@ -621,7 +622,7 @@ export function workingDayCount(
 
 const isoOf = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 
-/** The days in the range that count as leave: not a rest day, not a declared holiday. */
+/** The days in the range that count as leave: not a rest day, not a holiday already paid. */
 function leaveDaysIn(startDate: string, endDate: string, offDays?: number[] | null, holidays?: { has(date: string): boolean } | null): string[] {
   const restDays = new Set(offDays && offDays.length > 0 ? offDays : [0, 6]);
   const start = new Date(startDate + "T00:00:00");
@@ -669,8 +670,36 @@ export async function getHolidayNamesInRange(startDate: string, endDate: string)
 }
 
 /**
- * Why a range has nothing to file leave for — "Dec 25 is a company holiday
- * (Christmas Day)…" when it's holidays (plus rest days), else the rest-day
+ * Declared holidays in the range that are already PAID for this employee,
+ * date → name. Only these can't take PTO (the day is paid anyway). Same
+ * rule as payroll (holidayPay.ts paidHolidayDates): technician-tier roles
+ * never get holiday pay; anyone else is paid when the holiday's Hourly /
+ * Fixed Salary pay setting (Holiday Calendar) is on for their rate that
+ * day. An unpaid holiday (No Work, No Pay — e.g. hourly staff) is a normal
+ * leave day: they file PTO for it to be paid.
+ */
+export async function getPaidHolidayNamesFor(profileId: string, startDate: string, endDate: string): Promise<Map<string, string>> {
+  const [holidays, profile, salary] = await Promise.all([
+    getCompanyHolidaysInRange(startDate, endDate),
+    supabase.from("profiles").select("role").eq("id", profileId).maybeSingle(),
+    supabase.from("salary_entries").select("compensation_type, effective_date, created_at").eq("profile_id", profileId).lte("effective_date", endDate),
+  ]);
+  const paid = new Map<string, string>();
+  if (holidays.length === 0 || paysAsTechnician((profile.data as { role?: string | null } | null)?.role)) return paid;
+  // Newest first: the rate in effect on a date is the first one dated on or before it.
+  const entries = ((salary.data ?? []) as { compensation_type: string; effective_date: string; created_at: string }[])
+    .slice()
+    .sort((a, b) => b.effective_date.localeCompare(a.effective_date) || b.created_at.localeCompare(a.created_at));
+  for (const h of holidays) {
+    const fixed = entries.find((e) => e.effective_date <= h.date)?.compensation_type === "fixed";
+    if ((fixed ? h.fixedSalaryPaid : h.hourlyPaid) === true) paid.set(h.date, h.name);
+  }
+  return paid;
+}
+
+/**
+ * Why a range has nothing to file leave for — "Dec 25 (Christmas Day) is a
+ * paid company holiday…" when it's paid holidays (plus rest days), else the rest-day
  * message. Shared by the filing forms and createPtoRequest/updatePtoRequest.
  */
 export function noLeaveDaysMessage(startDate: string, endDate: string, offDays: number[] | null | undefined, holidays: Map<string, string>): string {
@@ -682,7 +711,7 @@ export function noLeaveDaysMessage(startDate: string, endDate: string, offDays: 
     }
   }
   return hit.length
-    ? `${hit.join(", ")} ${hit.length === 1 ? "is a company holiday" : "are company holidays"} — PTO can't be filed for declared holidays.`
+    ? `${hit.join(", ")} ${hit.length === 1 ? "is a paid company holiday" : "are paid company holidays"} for this employee — it's already paid, so no PTO is needed.`
     : "Every day in that range is a scheduled rest day — there's nothing to file leave for.";
 }
 
@@ -696,8 +725,9 @@ async function getProfileOffDays(profileId: string): Promise<number[] | null> {
 }
 
 async function leaveHoursFor(profileId: string, startDate: string, endDate: string): Promise<number> {
-  const [offDays, holidays] = await Promise.all([getProfileOffDays(profileId), getHolidayNamesInRange(startDate, endDate)]);
-  // Declared holidays aren't leave days — a request that's only holidays (and rest days) is refused.
+  const [offDays, holidays] = await Promise.all([getProfileOffDays(profileId), getPaidHolidayNamesFor(profileId, startDate, endDate)]);
+  // Holidays already paid for this employee aren't leave days — a request that's only those (and rest days) is refused.
+  // An unpaid holiday (No Work, No Pay) counts like any working day.
   const days = workingDayCount(startDate, endDate, offDays, holidays);
   if (days === 0) throw new Error(noLeaveDaysMessage(startDate, endDate, offDays, holidays));
   return days * 8;

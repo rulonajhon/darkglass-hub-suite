@@ -103,6 +103,7 @@ const PartInventory = lazy(() => import("@/components/PartInventory").then((m) =
 const PartDailyPickup = lazy(() => import("@/components/PartDailyPickup").then((m) => ({ default: m.PartDailyPickup })));
 const PartDailyCollection = lazy(() => import("@/components/PartDailyCollection").then((m) => ({ default: m.PartDailyCollection })));
 const PartReturn = lazy(() => import("@/components/PartReturn").then((m) => ({ default: m.PartReturn })));
+const StockDeductionPage = lazy(() => import("@/components/StockDeductionPage").then((m) => ({ default: m.StockDeductionPage })));
 const ReservedPartList = lazy(() => import("@/components/ReservedPartList").then((m) => ({ default: m.ReservedPartList })));
 const PartsDailyReportEbay = lazy(() => import("@/components/PartsDailyReportEbay").then((m) => ({ default: m.PartsDailyReportEbay })));
 const PartsDashboard = lazy(() => import("@/components/PartsDashboard").then((m) => ({ default: m.PartsDashboard })));
@@ -744,6 +745,8 @@ function SubModule() {
         ? <PartReceive mod={mod} sub={sub} />
         : sub.custom === "part-return"
         ? <PartReturn mod={mod} sub={sub} />
+        : sub.custom === "stock-deduction"
+        ? <StockDeductionPage mod={mod} sub={sub} />
         : sub.custom === "return-pickup"
         ? <ReturnPickupPage />
         : sub.custom === "repair-statuses"

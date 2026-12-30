@@ -328,3 +328,56 @@ export function timeLeft(iso: string, now: Date = new Date()): string {
   const d = Math.floor(mins / 1440), h = Math.floor((mins % 1440) / 60), m = mins % 60;
   return d > 0 ? `${d}d ${h}h` : h > 0 ? `${h}h ${m}m` : `${m}m`;
 }
+
+/**
+ * The tables a lock guards (migration 0485), and how each one is dated —
+ * "range" = period_start / period_end, "pto" = start_date / end_date,
+ * otherwise the one date column.
+ */
+const PAYROLL_DATA_TABLES: { table: string; date: string }[] = [
+  { table: "timecard_entries", date: "work_date" },
+  { table: "trainee_timecard_entries", date: "work_date" },
+  { table: "timecard_corrections", date: "work_date" },
+  { table: "attendance_notes", date: "note_date" },
+  { table: "payroll_paid_day_credits", date: "work_date" },
+  { table: "tech_daily_mileage", date: "work_date" },
+  { table: "mileage_entries", date: "work_date" },
+  { table: "pto_requests", date: "pto" },
+  { table: "tech_custom_pay_items", date: "range" },
+  { table: "tech_manual_pay_items", date: "range" },
+  { table: "tech_category_overrides", date: "range" },
+  { table: "payroll_hourly_ot_overrides", date: "range" },
+  { table: "tech_tax_lines", date: "range" },
+  { table: "payroll_adjustments", date: "range" },
+  { table: "payroll_review_breakdowns", date: "range" },
+  { table: "payroll_review_marks", date: "range" },
+  { table: "payroll_employee_notes", date: "range" },
+  { table: "employee_files", date: "range" },
+];
+
+/**
+ * Of `profileIds`, the ones with anything dated in `start`–`end` that the
+ * period's lock guards: hours, attendance, mileage, PTO, custom / tax lines,
+ * adjustments, review marks, paystubs. A reopen's "Whose payroll" lists
+ * these deactivated people next to the active ones (no "Show deactivated"
+ * needed). A table that can't be read is skipped.
+ */
+export async function profilesWithPayrollData(start: string, end: string, profileIds: string[]): Promise<Set<string>> {
+  const found = new Set<string>();
+  const chunks: string[][] = [];
+  for (let i = 0; i < profileIds.length; i += 100) chunks.push(profileIds.slice(i, i + 100));
+  await Promise.all(
+    PAYROLL_DATA_TABLES.flatMap(({ table, date }) =>
+      chunks.map(async (ids) => {
+        let q = supabase.from(table).select("profile_id").in("profile_id", ids);
+        if (date === "range") q = q.lte("period_start", end).gte("period_end", start);
+        else if (date === "pto") q = q.lte("start_date", end).gte("end_date", start);
+        else q = q.gte(date, start).lte(date, end);
+        const { data, error } = await q.limit(1000);
+        if (error) { console.warn(`payroll locks: ${table}`, error.message); return; }
+        for (const r of (data ?? []) as { profile_id: string | null }[]) if (r.profile_id) found.add(r.profile_id);
+      })
+    )
+  );
+  return found;
+}

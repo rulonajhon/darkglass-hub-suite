@@ -9140,8 +9140,8 @@ function MobileTimeOffView({ userName, profileId, companyId, role }: { userName:
   const ptoAvailable = Math.max(0, ptoRemaining - ptoPending);
   const ptoUsedUp = ptoEligible && !loading && !!ptoYear && ptoAvailable <= 0;
   const myOffDays = companyProfiles.find((p) => p.id === profileId)?.off_days;
-  // Declared holidays aren't PTO days — PTO can't be filed for them.
-  const holidayNames = useHolidayNames();
+  // Holidays already paid for me aren't PTO days; an unpaid one (No Work, No Pay) is.
+  const holidayNames = useHolidayNames(profileId);
   const requestedDays = startDate && endDate && startDate <= endDate ? workingDayCount(startDate, endDate, myOffDays, holidayNames) : null;
 
   useEffect(() => {

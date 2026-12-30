@@ -467,6 +467,18 @@ export default {
       ),
     );
 
+    // Logistics → Stock Deduction: the stock as it is at the start of the
+    // day, saved once a day (first hourly run of the Chicago day) for "This
+    // month" and "Ordered despite stock" (migration 0538; skips until run).
+    ctx.waitUntil(
+      import("./lib/server/stockDeductionSnapshot").then(
+        ({ runStockDeductionSnapshot }) => runStockDeductionSnapshot(merged),
+      ).then(
+        (result) => { if (result.rows || result.errors.length) console.log("stockDeductionSnapshot:", JSON.stringify(result)); },
+        (error) => console.error("stockDeductionSnapshot failed:", error),
+      ),
+    );
+
     // No separate cron entry for this either — the hourly tick above lands on an
     // exact America/Chicago hour boundary too (see passwordResetSchedule.ts's
     // header comment), so this just checks "is it Monday 00:00 Chicago time

@@ -89,6 +89,10 @@ export interface PartReturnRow {
   repairStatus: string;
   returnReason: string;
   returnQty: number;
+  /** part_price — Amount = price × qty (Deadline / Amount columns, Stock Deduction rules). */
+  price: number;
+  poDate: string;
+  receivedDate: string;
 }
 
 function daysSince(dateStr: string | null): number | null {
@@ -112,7 +116,7 @@ export async function getPartReturns(): Promise<PartReturnRow[]> {
     const { data, error } = await supabase
       .from("parts")
       .select(
-        "id, part_no, part_dist, part_desc, po_no, invoice_no, invoice_date, quantity, core_value, scan_out_qty, status, ra_no, ra_date, claim_to, return_status, return_reason, return_qty, tickets!inner(ticket_no, location, schedule_date, technician, status)"
+        "id, part_no, part_dist, part_desc, po_no, invoice_no, invoice_date, po_date, received_date, part_price, quantity, core_value, scan_out_qty, status, ra_no, ra_date, claim_to, return_status, return_reason, return_qty, tickets!inner(ticket_no, location, schedule_date, technician, status)"
       )
       .not("status", "in", `(${NOT_YET_RECEIVED_STATUSES.join(",")})`)
       .range(from, from + PAGE_SIZE - 1);
@@ -149,6 +153,9 @@ export async function getPartReturns(): Promise<PartReturnRow[]> {
     repairStatus: row.tickets?.status || "",
     returnReason: row.return_reason || "",
     returnQty: row.return_qty !== null && row.return_qty !== undefined ? Number(row.return_qty) : Number(row.quantity ?? 0),
+    price: Number(row.part_price ?? 0),
+    poDate: row.po_date || "",
+    receivedDate: row.received_date || "",
   }));
 }
 

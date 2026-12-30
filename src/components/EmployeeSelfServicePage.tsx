@@ -218,8 +218,8 @@ export function EmployeeSelfServicePage({ mod, sub }: { mod: ModuleDef; sub: Sub
   const [allCorrections, setAllCorrections] = useState<TimecardCorrectionRow[]>([]);
   const [allEmployeeRequests, setAllEmployeeRequests] = useState<EmployeeRequestRow[]>([]);
   const [companyProfiles, setCompanyProfiles] = useState<ProfileRow[]>([]);
-  // Declared holidays aren't PTO days — PTO can't be filed for them.
-  const holidayNames = useHolidayNames();
+  // Holidays already paid for me aren't PTO days; an unpaid one (No Work, No Pay) is.
+  const holidayNames = useHolidayNames(myProfileId);
   const [requestsLoading, setRequestsLoading] = useState(true);
   const [myPayslips, setMyPayslips] = useState<MyPayslipRow[]>([]);
   // Notes from Payroll (migration 0399) — unread ones show as a banner above

@@ -1,4 +1,48 @@
 import { logAppError } from "@/lib/appErrorLog";
+import { isStaleChunkError } from "@/lib/staleChunkReload";
+
+/** Shown when the PDF code can't load because the app was updated after this page was opened. */
+export const PDF_APP_UPDATED_MESSAGE = "AH Solutions was just updated. Reload this page and sign again.";
+
+type PdfLibraries = {
+  html2canvas: typeof import("html2canvas").default;
+  jsPDF: typeof import("jspdf").jsPDF;
+};
+
+let pdfLibraries: Promise<PdfLibraries> | null = null;
+
+/**
+ * html2canvas + jsPDF, loaded on first use (they're big). Their files share
+ * the "vendor" file, so their names change with most deploys and a page
+ * opened before a deploy asks for files that are gone. Vite's failed-load
+ * event then reloads the page (staleChunkReload.ts) and the import comes
+ * back `undefined` instead of failing — that was "Cannot read properties of
+ * undefined (reading 'jsPDF')" right after someone signed (23 times from
+ * 11/30 to 12/23, every one after a deploy that day). Both cases now give
+ * PDF_APP_UPDATED_MESSAGE. useSignaturePad calls preloadPdfLibraries() when
+ * a signature pad appears, so a page opened before a deploy already has
+ * these in memory by the time the person signs.
+ */
+export function loadPdfLibraries(): Promise<PdfLibraries> {
+  if (!pdfLibraries) {
+    pdfLibraries = Promise.all([import("html2canvas"), import("jspdf")])
+      .then(([h2c, pdf]) => {
+        // Vite hands back undefined when a file failed to load and the reload took over.
+        if (!h2c?.default || !pdf?.jsPDF) throw new Error(PDF_APP_UPDATED_MESSAGE);
+        return { html2canvas: h2c.default, jsPDF: pdf.jsPDF };
+      })
+      .catch((err) => {
+        pdfLibraries = null; // the next try loads again
+        throw isStaleChunkError(err) ? new Error(PDF_APP_UPDATED_MESSAGE) : err;
+      });
+  }
+  return pdfLibraries;
+}
+
+/** Starts loading the PDF libraries now (a signature pad just appeared); errors are left to the real signing step. */
+export function preloadPdfLibraries(): void {
+  loadPdfLibraries().catch(() => undefined);
+}
 
 /**
  * Renders arbitrary HTML (body markup + styles) into an isolated, blank
@@ -62,7 +106,7 @@ async function captureHtmlToPdfBlobInner(
     // adjust the DOM in response, so html2canvas captures the adjusted
     // result rather than the pre-adjustment layout.
     opts?.beforeCapture?.(iframe.contentDocument!);
-    const [{ default: html2canvas }, { jsPDF }] = await Promise.all([import("html2canvas"), import("jspdf")]);
+    const { html2canvas, jsPDF } = await loadPdfLibraries();
     // useCORS: true — a signature image (uploaded to Firebase Storage,
     // a real cross-origin URL, unlike the logo which is embedded as a
     // local data: URL) is otherwise silently skipped by html2canvas
@@ -134,7 +178,7 @@ async function captureHtmlPagesToPdfBlobInner(
 ): Promise<Blob> {
   const width = opts?.width ?? 816;
   const height = opts?.height ?? 1056;
-  const [{ default: html2canvas }, { jsPDF }] = await Promise.all([import("html2canvas"), import("jspdf")]);
+  const { html2canvas, jsPDF } = await loadPdfLibraries();
   const PX_TO_PT = 0.75;
   const pageWidthPt = width * PX_TO_PT;
   let pdf: InstanceType<typeof jsPDF> | null = null;

@@ -3,6 +3,7 @@ import { Link, useNavigate } from "@tanstack/react-router";
 import { useSmartBack } from "@/hooks/useSmartBack";
 import { ChevronLeft, Printer, PackageCheck } from "lucide-react";
 import { LOCATIONS } from "@/lib/locations";
+import { branchLabel, sameBranch } from "@/lib/branchName";
 import { branchDonutHex } from "@/lib/branchDisplay";
 import { DonutSummaryCard, CATEGORICAL_DONUT_HEX, DONUT_OTHER_COLOR, DONUT_TOP_N, topDonutSlices } from "@/components/DonutSummaryCard";
 import { BranchBarChart } from "@/components/BranchBarChart";
@@ -10,12 +11,17 @@ import { BranchBarChart } from "@/components/BranchBarChart";
 // Location value for parts whose ticket has no location — distinct from ""
 // (which means "all locations" in the Location filter).
 const NO_LOCATION = "(No location)";
+// Tickets spell some branches two ways ("Jackson,TN" / "Jackson, TN") — one branch here (src/lib/branchName.ts).
+const inLocation = (rowLocation: string, picked: string) => (picked === NO_LOCATION ? !rowLocation : sameBranch(rowLocation, picked));
+const branchOf = (rowLocation: string) => branchLabel(rowLocation) || NO_LOCATION;
 import { getPartReturns, updatePartReturnEntryRow, submitPartReturnBatch, type PartReturnRow } from "@/lib/supabase/partReturn";
 import { marconeLookupPart, marconeRequestReturn, marconeGetReaQrCode, marconeFindReturnableItems, type MarconePartInfo } from "@/lib/marconeApi";
 import { FloatingHorizontalScrollbar } from "@/components/FloatingHorizontalScrollbar";
 import type { ModuleDef, SubModuleDef } from "@/lib/modules";
 import { usePersistedTab } from "@/lib/usePersistedTab";
 import { todayISO } from "@/lib/localDate";
+import { DEFAULT_STOCK_SETTINGS, isInStockStatus, PART_RETURN_PICKED_KEY, partDeadline, type StockSettings } from "@/lib/stockDeduction";
+import { getStockSettings } from "@/lib/supabase/stockDeduction";
 
 const STATUS_COLOR: Record<string, React.CSSProperties> = {
   Claimed: { background: "#d1fae5", color: "#065f46" },
@@ -43,11 +49,12 @@ const RETURN_REASONS = ["Not Needed", "Defect", "DMG", "PNN", "Qty Discrepancy"]
 // Part Provider is a fixed, user-specified set of 4 buckets (not a
 // dynamically-fetched list) that every real part_dist value gets grouped
 // into - replaces the earlier separate "Part Dist." filter entirely.
-const PROVIDER_OPTIONS = ["Marcone", "Encompass", "LG", "Other"];
+const PROVIDER_OPTIONS = ["Marcone", "Encompass", "SquareTrade", "LG", "Other"];
 function providerGroupOf(partDist: string): string {
   const d = (partDist || "").toLowerCase();
   if (d.includes("marcone")) return "Marcone";
   if (d.includes("encompass")) return "Encompass";
+  if (d.includes("square")) return "SquareTrade";
   if (d.includes("lg")) return "LG";
   return "Other";
 }
@@ -132,6 +139,11 @@ export function PartReturn({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef }) 
   const [includeReturned, setIncludeReturned] = useState(false);
   const [includeReserved, setIncludeReserved] = useState(false);
   const [resultSearch, setResultSearch] = useState("");
+  // Deadline — Stock Deduction's rules: Marcone 90 days from the invoice, Encompass / SquareTrade 30 (stock_deduction_settings).
+  const [stockSettings, setStockSettings] = useState<StockSettings>(DEFAULT_STOCK_SETTINGS);
+  const [deadlineFilter, setDeadlineFilter] = useState("");
+  // Parts picked on Stock Deduction → "Open the selected in Part Return" (read once, then cleared).
+  const [pickedIds, setPickedIds] = useState<Set<string> | null>(null);
 
   const [selectedForReturn, setSelectedForReturn] = useState<Set<string>>(new Set());
   const [showReturnConfirm, setShowReturnConfirm] = useState(false);
@@ -158,6 +170,31 @@ export function PartReturn({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef }) 
       .catch((err) => setLoadError(err instanceof Error ? err.message : String(err)))
       .finally(() => setLoading(false));
   }, []);
+
+  useEffect(() => {
+    getStockSettings().then(setStockSettings).catch(() => undefined);
+    try {
+      const raw = sessionStorage.getItem(PART_RETURN_PICKED_KEY);
+      if (raw) {
+        sessionStorage.removeItem(PART_RETURN_PICKED_KEY);
+        const parsed = JSON.parse(raw) as { ids?: string[]; at?: number };
+        if (Array.isArray(parsed.ids) && parsed.ids.length && Date.now() - Number(parsed.at ?? 0) < 10 * 60 * 1000) setPickedIds(new Set(parsed.ids));
+      }
+    } catch {
+      /* nothing picked */
+    }
+  }, []);
+
+  // Picked parts: open the tab they're on and, when they share one provider, pick it so they can be returned together.
+  useEffect(() => {
+    if (!pickedIds || !allRows.length) return;
+    const picked = allRows.filter((r) => pickedIds.has(r.id));
+    if (!picked.length) return;
+    setTab(picked.every((r) => r.coreValue > 0) ? "core" : "return");
+    const providers = new Set(picked.map((r) => providerGroupOf(r.partDist)));
+    if (providers.size === 1) setProvider([...providers][0]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pickedIds, allRows.length]);
 
   useEffect(() => {
     if (!modalPartNo) {
@@ -391,10 +428,36 @@ export function PartReturn({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef }) 
 
   const byTab = useMemo(() => allRows.filter((r) => (tab === "core" ? r.coreValue > 0 : r.coreValue <= 0)), [allRows, tab]);
 
+  const today = todayISO();
+  // Only parts sitting in stock (Not Used & Stocked / Defective) have a deadline — same rule as Stock Deduction.
+  const deadlineById = useMemo(
+    () =>
+      new Map(
+        allRows.map((r) => [
+          r.id,
+          isInStockStatus(r.status)
+            ? partDeadline({ partDist: r.partDist, invoiceDate: r.invoiceDate || null, poDate: r.poDate || null, receivedDate: r.receivedDate || null }, stockSettings, today)
+            : { deadline: null, daysLeft: null },
+        ]),
+      ),
+    [allRows, stockSettings, today],
+  );
+  const matchesDeadline = (r: PartReturnRow) => {
+    if (!deadlineFilter) return true;
+    const d = deadlineById.get(r.id);
+    if (deadlineFilter === "none") return !d?.deadline;
+    if (d?.daysLeft == null) return false;
+    if (deadlineFilter === "past") return d.daysLeft < 0;
+    return d.daysLeft >= 0 && d.daysLeft <= Number(deadlineFilter);
+  };
+
   const matchesCommonFilters = (r: PartReturnRow) => {
+    if (pickedIds) return pickedIds.has(r.id);
     if (provider && providerGroupOf(r.partDist) !== provider) return false;
-    if (location && (r.location || NO_LOCATION) !== location) return false;
-    if (r.aging !== null && (r.aging < agingMin || r.aging > agingMax)) return false;
+    if (location && !inLocation(r.location, location)) return false;
+    // A Deadline filter replaces Aging (the default 0–90 Aging hides every part past its deadline).
+    if (!deadlineFilter && r.aging !== null && (r.aging < agingMin || r.aging > agingMax)) return false;
+    if (!matchesDeadline(r)) return false;
     if (!includeReturned && r.returnStatus !== "NOT RECEIVED") return false;
     if (!includeReserved && reservedQty(r) > 0) return false;
     if (uniqueIdSearch && !r.id.toLowerCase().includes(uniqueIdSearch.toLowerCase()) && !r.invoiceNo.toLowerCase().includes(uniqueIdSearch.toLowerCase())) return false;
@@ -407,8 +470,9 @@ export function PartReturn({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef }) 
 
   const rows = useMemo(
     () => byTab.filter((r) => matchesCommonFilters(r)),
-    [byTab, provider, location, agingMin, agingMax, includeReturned, includeReserved, uniqueIdSearch, resultSearch]
+    [byTab, provider, location, agingMin, agingMax, includeReturned, includeReserved, uniqueIdSearch, resultSearch, deadlineFilter, deadlineById, pickedIds]
   );
+  const rowsAmount = rows.reduce((sum, r) => sum + (r.price || 0) * (r.quantity || 0), 0);
 
   // Branch Summary — same shape as Part Receive's own version: per-branch
   // Not Returned/Returned counts (returnStatus "NOT RECEIVED" is the
@@ -427,8 +491,8 @@ export function PartReturn({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef }) 
   // Built from the locations actually on these parts, not the LOCATIONS
   // list — a ticket whose location is spelled differently or blank would
   // otherwise be dropped from the chart and totals.
-  const branchSummary = Array.from(new Set(branchScoped.map((r) => r.location || NO_LOCATION))).map((loc) => {
-    const items = branchScoped.filter((r) => (r.location || NO_LOCATION) === loc);
+  const branchSummary = Array.from(new Set(branchScoped.map((r) => branchOf(r.location)))).map((loc) => {
+    const items = branchScoped.filter((r) => branchOf(r.location) === loc);
     return {
       location: loc,
       notReturned: items.filter((r) => r.returnStatus === "NOT RECEIVED").length,
@@ -453,7 +517,7 @@ export function PartReturn({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef }) 
   // (Provider) instead of Location, so picking one in the dropdown doesn't
   // just collapse this donut down to a single 100% slice.
   const providerScoped = byTab.filter((r) => {
-    if (location && (r.location || NO_LOCATION) !== location) return false;
+    if (location && !inLocation(r.location, location)) return false;
     if (r.aging !== null && (r.aging < agingMin || r.aging > agingMax)) return false;
     return true;
   });
@@ -470,7 +534,7 @@ export function PartReturn({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef }) 
         <style>{`
           .pr-panel { width: 100%; min-width: 0; }
           .pr-panel + .pr-panel { margin-top: 0.9rem; }
-          .controls-grid { display: grid; grid-template-columns: repeat(4, minmax(160px, 1fr)); gap: 0.75rem; margin-bottom: 0.7rem; }
+          .controls-grid { display: grid; grid-template-columns: repeat(5, minmax(150px, 1fr)); gap: 0.75rem; margin-bottom: 0.7rem; }
           .field { display: flex; flex-direction: column; gap: 0.25rem; }
           .field label { font-size: 0.78rem; font-weight: 700; color: #e5e7eb; }
           .field label.required::after { content: " *"; color: #ef4444; }
@@ -619,6 +683,15 @@ export function PartReturn({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef }) 
               </div>
             </div>
             <div className="field">
+              <label htmlFor="deadlineFilter">Deadline</label>
+              <select id="deadlineFilter" value={deadlineFilter} onChange={(e) => setDeadlineFilter(e.target.value)}>
+                <option value="">All (use Aging)</option>
+                <option value="past">Past the deadline</option>
+                {["7", "14", "30", "60", "90"].map((d) => <option key={d} value={d}>Due within {d} days</option>)}
+                <option value="none">No deadline (not in stock, other providers, no date)</option>
+              </select>
+            </div>
+            <div className="field">
               <label htmlFor="uniqueIdSearch">Unique ID / Invoice No</label>
               <input id="uniqueIdSearch" type="text" value={uniqueIdSearch} onChange={(e) => setUniqueIdSearch(e.target.value)} />
             </div>
@@ -632,11 +705,22 @@ export function PartReturn({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef }) 
               <input type="checkbox" checked={includeReserved} onChange={(e) => setIncludeReserved(e.target.checked)} className="accent-blue-500" />
               Include Reserved
             </label>
+            {deadlineFilter && <span className="text-xs text-amber-300">Aging is ignored while a Deadline filter is on.</span>}
+            <span className="text-xs text-muted-foreground">
+              Deadline (Not Used &amp; Stocked / Defective parts): Marcone {stockSettings.days.Marcone} days from the invoice, Encompass {stockSettings.days.Encompass}, SquareTrade {stockSettings.days.SquareTrade} (Logistics → Stock Deduction).
+            </span>
             <button type="button" className="btn flex items-center gap-2 px-4" onClick={() => window.print()}>
               <Printer className="h-3.5 w-3.5" /> Print
             </button>
           </div>
         </div>
+
+        {pickedIds && (
+          <div className="no-print mt-3 rounded-lg border border-blue-400/40 bg-blue-500/10 px-4 py-2 text-sm text-blue-100 flex items-center gap-3 flex-wrap">
+            Showing the {pickedIds.size} part{pickedIds.size === 1 ? "" : "s"} picked on Stock Deduction (other filters are off).
+            <button type="button" className="btn px-3" onClick={() => setPickedIds(null)}>Show all</button>
+          </div>
+        )}
 
         <div className="tab-buttons no-print">
           <button type="button" className={`tab-btn ${tab === "return" ? "active" : ""}`} onClick={() => setTab("return")}>Part Return</button>
@@ -645,7 +729,7 @@ export function PartReturn({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef }) 
 
         <div className="glass-panel pr-panel">
           <div className="actions-row no-print">
-            <div className="result-info">{rows.length} record{rows.length !== 1 ? "s" : ""} found</div>
+            <div className="result-info">{rows.length} record{rows.length !== 1 ? "s" : ""} found · ${rowsAmount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
             <div className="flex items-center gap-3">
               {returnSubmitMessage && <span className="text-sm font-semibold text-green-300">{returnSubmitMessage}</span>}
               {provider ? (
@@ -687,6 +771,9 @@ export function PartReturn({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef }) 
                       <th rowSpan={2}>Part Status</th>
                       <th rowSpan={2}>Invoice Date</th>
                       <th rowSpan={2}>Aging</th>
+                      <th rowSpan={2}>Deadline</th>
+                      <th rowSpan={2}>Days left</th>
+                      <th rowSpan={2}>Amount</th>
                       <th rowSpan={2}>Reason</th>
                       <th rowSpan={2}>Return Qty</th>
                       <th rowSpan={2}>RA #</th>
@@ -704,7 +791,7 @@ export function PartReturn({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef }) 
                   </thead>
                   <tbody>
                     {rows.length === 0 ? (
-                      <tr><td colSpan={20} className="text-center py-8 text-muted-foreground">No records found.</td></tr>
+                      <tr><td colSpan={23} className="text-center py-8 text-muted-foreground">No records found.</td></tr>
                     ) : rows.map((r) => (
                       <tr key={r.id}>
                         <td>{providerGroupOf(r.partDist) === "Marcone" ? (marconeAccountNumber() || "—") : "—"}</td>
@@ -728,6 +815,17 @@ export function PartReturn({ mod, sub }: { mod: ModuleDef; sub: SubModuleDef }) 
                         <td><span className="status-pill" style={STATUS_COLOR[r.status] || {}}>{r.status || "—"}</span></td>
                         <td>{r.invoiceDate || "—"}</td>
                         <td className="money">{r.aging === null ? "—" : r.aging}</td>
+                        {(() => {
+                          const d = deadlineById.get(r.id);
+                          const left = d?.daysLeft ?? null;
+                          return (
+                            <>
+                              <td>{d?.deadline ? `${d.deadline.slice(5, 7)}/${d.deadline.slice(8, 10)}/${d.deadline.slice(0, 4)}` : "—"}</td>
+                              <td className="money" style={left == null ? undefined : left < 0 ? { color: "#f87171", fontWeight: 700 } : left <= 14 ? { color: "#fbbf24", fontWeight: 700 } : undefined}>{left ?? "—"}</td>
+                              <td className="money">{r.price ? formatMoney(r.price * (r.quantity || 0)) : "—"}</td>
+                            </>
+                          );
+                        })()}
                         <td>
                           <select
                             className="cell-input"

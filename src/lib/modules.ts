@@ -20,7 +20,7 @@ export interface SubModuleDef {
   // Custom seed generator; receives index
   seed: (i: number) => Record<string, unknown>;
   count?: number;
-  custom?: "part-return" | "part-return-status" | "claims-pipeline" | "work-map" | "part-order" | "part-receive" | "return-pickup" | "repair-statuses" | "ticket-list" | "user-management" | "account-management" | "location-management" | "csr-main-dashboard" | "csr-team-daily-report" | "csr-daily-report" | "call-tracker" | "csr-status-summary" | "reserved-part-list-custom" | "part-daily-report-ebay" | "parts-dashboard" | "claims-dashboard" | "staff-list" | "it-tickets" | "company-settings" | "universal-activity-log" | "notification-organizer"; // hook for special pages
+  custom?: "part-return" | "part-return-status" | "stock-deduction" | "claims-pipeline" | "work-map" | "part-order" | "part-receive" | "return-pickup" | "repair-statuses" | "ticket-list" | "user-management" | "account-management" | "location-management" | "csr-main-dashboard" | "csr-team-daily-report" | "csr-daily-report" | "call-tracker" | "csr-status-summary" | "reserved-part-list-custom" | "part-daily-report-ebay" | "parts-dashboard" | "claims-dashboard" | "staff-list" | "it-tickets" | "company-settings" | "universal-activity-log" | "notification-organizer"; // hook for special pages
   /** Still a real, routable submodule (role gates, custom dispatch — everything works) — just excluded from the module's own tile grid because another page links to it directly instead (e.g. Flash Tech Calendar via a button on Expense Tracking). Keeps the tile grid from accumulating every niche page. */
   hiddenFromGrid?: boolean;
 }
@@ -846,6 +846,15 @@ const partsMod: ModuleDef = {
       fields: [], // handled by custom page
       seed: () => ({}),
       custom: "part-return-status",
+    },
+    // USAPP Part → Inventory Reduction for Marcone / Encompass / SquareTrade (StockDeductionPage.tsx, migration 0538).
+    {
+      slug: "stock-deduction",
+      title: "Stock Deduction",
+      description: "Marcone, Encompass and SquareTrade parts in stock — return deadlines, past-due decisions, monthly goal and file import.",
+      fields: [],
+      seed: () => ({}),
+      custom: "stock-deduction",
     },
     {
       slug: "po-status",
