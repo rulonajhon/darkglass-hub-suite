@@ -16,6 +16,7 @@ import {
   getAttendanceForRange,
   getMyProfileSchedule,
   getEntryForDate,
+  resolveScheduledShiftHours,
   splitRegularOvertimeWeekly,
   CSR_WEEKLY_OVERTIME_THRESHOLD,
 } from "@/lib/supabase/timecards";
@@ -52,6 +53,8 @@ import {
   correctionShiftMinutes,
   formatShift,
   CORRECTION_MEAL_REQUIRED_AFTER_MINUTES,
+  correctionMealRequired as correctionNeedsMeal,
+  isShortScheduleForMeal,
   validateSelfCorrectionDate,
   selfCorrectionEarliestDate,
   getSelfCorrectionWindow,
@@ -274,9 +277,12 @@ export function EmployeeSelfServicePage({ mod, sub }: { mod: ModuleDef; sub: Sub
     });
   }, [modalType]);
   const correctionShift = correctionShiftMinutes(formData.correctedCheckIn, formData.correctedCheckOut);
-  // Over 6 hours: meal fields unlocked and required. 6 hours or less (or
-  // not both punches entered yet): locked — a meal on a short shift is unpaid.
-  const correctionMealRequired = correctionShift !== null && correctionShift > CORRECTION_MEAL_REQUIRED_AFTER_MINUTES;
+  // The caller's gross scheduled shift (set with the attendance load below).
+  // Scheduled for 6 hours or less: a meal is never required, even when the
+  // corrected shift runs a minute or two over — the time clock doesn't let
+  // them take one. Otherwise over 6 hours: Meal Out and Meal In required.
+  const [myScheduledShiftHours, setMyScheduledShiftHours] = useState<number | null>(null);
+  const correctionMealRequired = correctionNeedsMeal(correctionShift, myScheduledShiftHours);
   // Which punches the employee is correcting. Unticked fields stay locked on
   // the timecard's own time for the picked date; ticking one unlocks it.
   const [correctionFix, setCorrectionFix] = useState<CorrectionPunchSelection>(NO_CORRECTION_PUNCHES);
@@ -357,6 +363,10 @@ export function EmployeeSelfServicePage({ mod, sub }: { mod: ModuleDef; sub: Sub
         const schedule = await getMyProfileSchedule(uid);
         if (cancelled) return;
         setMyProfileId(schedule.profileId);
+        {
+          const scheduled = resolveScheduledShiftHours(schedule.requiredCheckIn, schedule.requiredCheckOut, schedule.workingHours, schedule.mealMinutes);
+          setMyScheduledShiftHours(scheduled > 0 ? scheduled : null);
+        }
         if (!schedule.profileId) return;
         const today = new Date();
         const start = new Date(today);
@@ -1079,6 +1089,7 @@ export function EmployeeSelfServicePage({ mod, sub }: { mod: ModuleDef; sub: Sub
             checkOut: formData.correctedCheckOut,
             mealStart: submittedMealStart,
             mealEnd: submittedMealEnd,
+            scheduledShiftHours: myScheduledShiftHours,
           });
           if (correctionTimesError) {
             alert(correctionTimesError);
@@ -2347,9 +2358,11 @@ export function EmployeeSelfServicePage({ mod, sub }: { mod: ModuleDef; sub: Sub
                       </div>
                       <p className={`text-[10px] ${correctionMealRequired ? "text-amber-300" : "text-slate-500"}`}>
                         {correctionShift === null
-                          ? "Tick the punch(es) to correct. The others stay locked on your timecard's times for that day. Meal Out/In are required only when the shift is over 6 hours."
+                          ? `Tick the punch(es) to correct. The others stay locked on your timecard's times for that day. Meal Out/In are required only when the shift is over 6 hours${isShortScheduleForMeal(myScheduledShiftHours) ? " (not for you: your schedule is 6 hours or less)" : ""}.`
                           : correctionMealRequired
                           ? `Shift is ${formatShift(correctionShift)} — over 6 hours, so meal start and end are required.`
+                          : correctionShift > CORRECTION_MEAL_REQUIRED_AFTER_MINUTES
+                          ? `Shift is ${formatShift(correctionShift)} — meal break optional (your schedule is 6 hours or less).`
                           : `Shift is ${formatShift(correctionShift)} — meal break optional (required only over 6 hours).`}
                       </p>
                     </>

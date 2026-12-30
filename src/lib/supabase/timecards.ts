@@ -186,6 +186,18 @@ export async function getMyProfileSchedule(firebaseUid: string): Promise<{
  * the old Check-In-to-Check-Out span) adds meal_minutes back on top, e.g.
  * 7.5 working hours + 30 meal minutes = an 8-hour shift.
  */
+/** A profile's gross scheduled shift in hours (resolveScheduledShiftHours), or null when none is set or it can't be read. */
+export async function getScheduledShiftHoursForProfile(profileId: string): Promise<number | null> {
+  const { data, error } = await supabase
+    .from("profiles")
+    .select("required_check_in, required_check_out, working_hours, meal_minutes")
+    .eq("id", profileId)
+    .maybeSingle();
+  if (error || !data) return null;
+  const hours = resolveScheduledShiftHours(data.required_check_in || "", data.required_check_out || "", data.working_hours, data.meal_minutes);
+  return hours > 0 ? hours : null;
+}
+
 export function resolveScheduledShiftHours(
   requiredCheckIn: string,
   requiredCheckOut: string,
