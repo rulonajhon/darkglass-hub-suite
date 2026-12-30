@@ -81,7 +81,7 @@ import { PayslipViewerSheet } from "@/components/PayslipViewerSheet";
 import type { EmployeePayslipData } from "@/lib/payslipTemplate";
 import { getEmployeeFileUrl, getMyEmployeeFiles, type EmployeeFileRow } from "@/lib/supabase/employeeFiles";
 import { getMyPayslips, payslipStatusLabel, payslipAdjustmentTextLines, type MyPayslipRow } from "@/lib/supabase/payslips";
-import { getMyProfileSchedule, getMonthEntries, getEntryForDate, getCompanyTimecardEntries, saveEntry as saveTimecardEntry, savePunch, clearPunch, canEditPunch, resolveScheduledShiftHours, type UITimeEntry, type CompanyTimecardEntry, type PunchField } from "@/lib/supabase/timecards";
+import { getMyProfileSchedule, getScheduledShiftHoursForProfile, getMonthEntries, getEntryForDate, getCompanyTimecardEntries, saveEntry as saveTimecardEntry, savePunch, clearPunch, canEditPunch, resolveScheduledShiftHours, type UITimeEntry, type CompanyTimecardEntry, type PunchField } from "@/lib/supabase/timecards";
 import {
   getTraineeEntryForDate,
   saveTraineePunch,
@@ -165,6 +165,8 @@ import {
   correctionShiftMinutes,
   formatShift,
   CORRECTION_MEAL_REQUIRED_AFTER_MINUTES,
+  correctionMealRequired,
+  isShortScheduleForMeal,
   type TimecardCorrectionRow,
 } from "@/lib/supabase/timecardCorrections";
 import { createNotification } from "@/lib/supabase/notifications";
@@ -10111,7 +10113,18 @@ function MobileTimeCorrectionView({ userName, profileId, companyId, role, prefil
   }, [profileId]);
 
   const shiftMinutes = correctionShiftMinutes(correctedCheckIn, correctedCheckOut);
-  const mealRequired = shiftMinutes !== null && shiftMinutes > CORRECTION_MEAL_REQUIRED_AFTER_MINUTES;
+  // Scheduled for 6 hours or less: no meal needed, even a minute or two over
+  // (the time clock's Meal button never let them take one).
+  const [scheduledShiftHours, setScheduledShiftHours] = useState<number | null>(null);
+  useEffect(() => {
+    if (!profileId) return;
+    let cancelled = false;
+    getScheduledShiftHoursForProfile(profileId)
+      .then((h) => { if (!cancelled) setScheduledShiftHours(h); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [profileId]);
+  const mealRequired = correctionMealRequired(shiftMinutes, scheduledShiftHours);
   // Which punches the tech is correcting. Unticked fields stay locked on the
   // timecard's own time for the picked date; ticking one unlocks it.
   const [fix, setFix] = useState<CorrectionPunchSelection>(NO_CORRECTION_PUNCHES);
@@ -10168,6 +10181,7 @@ function MobileTimeCorrectionView({ userName, profileId, companyId, role, prefil
       checkOut: correctedCheckOut,
       mealStart: correctedMealStart,
       mealEnd: correctedMealEnd,
+      scheduledShiftHours,
     });
     if (timesError) {
       setMsgIsError(true);
@@ -10347,9 +10361,11 @@ function MobileTimeCorrectionView({ userName, profileId, companyId, role, prefil
 
         <p className="mtech-muted" style={{ padding: "0.25rem 0", color: mealRequired ? "#fcd34d" : undefined }}>
           {shiftMinutes === null
-            ? "Tick the punch(es) to correct. The others stay locked on your timecard's times for that day. Meal Out/In are required only when the shift is over 6 hours."
+            ? `Tick the punch(es) to correct. The others stay locked on your timecard's times for that day. Meal Out/In are required only when the shift is over 6 hours${isShortScheduleForMeal(scheduledShiftHours) ? " (not for you: your schedule is 6 hours or less)" : ""}.`
             : mealRequired
             ? `Shift is ${formatShift(shiftMinutes)} — over 6 hours, so meal start and end are required.`
+            : shiftMinutes > CORRECTION_MEAL_REQUIRED_AFTER_MINUTES
+            ? `Shift is ${formatShift(shiftMinutes)} — meal break optional (your schedule is 6 hours or less).`
             : `Shift is ${formatShift(shiftMinutes)} — meal break optional (required only over 6 hours).`}
         </p>
 

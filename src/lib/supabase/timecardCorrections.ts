@@ -390,6 +390,24 @@ export function canReviewCorrectionStage(
  */
 /** A shift longer than this (corrected check-in → check-out) must include a meal break. */
 export const CORRECTION_MEAL_REQUIRED_AFTER_MINUTES = 6 * 60;
+/** Someone scheduled for this many hours or less never has to add a meal — the time clock doesn't let them take one (MobileTechApp's Meal button). */
+export const CORRECTION_MEAL_EXEMPT_SCHEDULE_HOURS = 6;
+
+/** True when the person's gross scheduled shift (resolveScheduledShiftHours) is 6 hours or less. No schedule on file (null/0) = false. */
+export function isShortScheduleForMeal(scheduledShiftHours?: number | null): boolean {
+  return typeof scheduledShiftHours === "number" && scheduledShiftHours > 0 && scheduledShiftHours <= CORRECTION_MEAL_EXEMPT_SCHEDULE_HOURS + 1e-9;
+}
+
+/**
+ * Whether a correction needs Meal Out and Meal In: the shift runs over 6
+ * hours, unless the person is scheduled for 6 hours or less — they clock out
+ * a minute or two late all the time, and the time clock never let them take
+ * a meal, so it would force a meal they didn't take. No schedule on file:
+ * the shift alone decides, as before.
+ */
+export function correctionMealRequired(shiftMinutes: number | null, scheduledShiftHours?: number | null): boolean {
+  return shiftMinutes !== null && shiftMinutes > CORRECTION_MEAL_REQUIRED_AFTER_MINUTES && !isShortScheduleForMeal(scheduledShiftHours);
+}
 
 function timeToMinutes(t: string): number | null {
   const m = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(t.trim());
@@ -416,11 +434,12 @@ export function formatShift(minutes: number): string {
  * mobile share this). Check In and Check Out are both required — a day can
  * only be corrected once it's been clocked out (validateSelfCorrectionDate),
  * so the full shift is known. Out must be after in, and a meal break is
- * required once that shift runs over 6 hours (optional at 6 hours or less).
+ * required once that shift runs over 6 hours (optional at 6 hours or less,
+ * and for anyone scheduled for 6 hours or less — correctionMealRequired).
  * Any meal given must be complete, in order, and inside the shift.
  * Returns an error message to show, or null when valid.
  */
-export function validateCorrectionTimes(t: { checkIn: string; checkOut: string; mealStart: string; mealEnd: string }): string | null {
+export function validateCorrectionTimes(t: { checkIn: string; checkOut: string; mealStart: string; mealEnd: string; scheduledShiftHours?: number | null }): string | null {
   const hasMealStart = Boolean(t.mealStart);
   const hasMealEnd = Boolean(t.mealEnd);
   if (!t.checkIn || !t.checkOut) {
@@ -430,7 +449,7 @@ export function validateCorrectionTimes(t: { checkIn: string; checkOut: string; 
   if (shift === null) {
     return `Check out (${t.checkOut}) must be after check in (${t.checkIn}). Double-check the AM/PM on the time picker.`;
   }
-  if (shift > CORRECTION_MEAL_REQUIRED_AFTER_MINUTES && (!hasMealStart || !hasMealEnd)) {
+  if (correctionMealRequired(shift, t.scheduledShiftHours) && (!hasMealStart || !hasMealEnd)) {
     return "This shift is over 6 hours, so Corrected Meal Start and Corrected Meal End are both required.";
   }
   if (hasMealStart !== hasMealEnd) return "Enter both Corrected Meal Start and Corrected Meal End, or leave both blank.";
@@ -464,13 +483,13 @@ export const CORRECTION_PUNCHES: { key: CorrectionPunch; label: string }[] = [
  */
 export function validateCorrectionSelection(
   fix: CorrectionPunchSelection,
-  t: { checkIn: string; checkOut: string; mealStart: string; mealEnd: string }
+  t: { checkIn: string; checkOut: string; mealStart: string; mealEnd: string; scheduledShiftHours?: number | null }
 ): string | null {
   if (!CORRECTION_PUNCHES.some(({ key }) => fix[key])) {
     return "Tick at least one punch to correct (Clock In, Clock Out, Meal Out or Meal In).";
   }
   const shift = correctionShiftMinutes(t.checkIn, t.checkOut);
-  const mealNeeded = shift !== null && shift > CORRECTION_MEAL_REQUIRED_AFTER_MINUTES;
+  const mealNeeded = correctionMealRequired(shift, t.scheduledShiftHours);
   for (const { key, label } of CORRECTION_PUNCHES) {
     const needed = key === "checkIn" || key === "checkOut" || mealNeeded;
     if (needed && !fix[key] && !t[key]) return `Your timecard has no ${label} for that day. Tick ${label} and enter it.`;
