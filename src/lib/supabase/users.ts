@@ -86,7 +86,8 @@ export interface ProfileRow {
   /** Heartbeat/activity presence — see migration 0163 and touchPresenceSeen/touchPresenceActive. */
   presence_seen_at: string | null;
   presence_active_at: string | null;
-  work_plan: Record<string, any> | null;
+  /** Not on getCompanyUsers() rows (it was 90% of that download) — read one person's with getProfileByUsername(). */
+  work_plan?: Record<string, any> | null;
   /** Trainee vs Regular — see migration 0152. Fetched separately/best-effort in getCompanyUsers (like working_hours/meal_minutes below), so it defaults to "regular" instead of breaking the whole roster if that migration hasn't been run yet. */
   employment_type: "trainee" | "regular";
   /** HR-initiated freeze (migration 0223) — see roleLabels.ts's isSubmoduleAllowedForFrozen. Same best-effort fetch pattern as employment_type; defaults to false. */
@@ -347,6 +348,20 @@ export async function isValidCompanyCode(companyCode: string): Promise<boolean> 
  */
 export async function getMyProfileId(firebaseUid: string): Promise<string | null> {
   if (!firebaseUid) return null;
+  if (myProfileId?.uid === firebaseUid) return myProfileId.promise;
+  const promise = fetchMyProfileId(firebaseUid);
+  const entry = { uid: firebaseUid, promise };
+  myProfileId = entry;
+  // Only a found id is kept: not found / failed is asked again next time.
+  void promise.then((id) => { if (!id && myProfileId === entry) myProfileId = null; }, () => { if (myProfileId === entry) myProfileId = null; });
+  return promise;
+}
+
+// A sign-in's profile id never changes, and ~10 parts of every page each ask
+// for it as they open — one request answers them all.
+let myProfileId: { uid: string; promise: Promise<string | null> } | null = null;
+
+async function fetchMyProfileId(firebaseUid: string): Promise<string | null> {
   const { data, error } = await supabase
     .from("profiles")
     .select("id")
@@ -585,12 +600,70 @@ export async function getCompanyUsersLite(): Promise<ProfileRow[]> {
   return res.rows;
 }
 
-async function fetchCompanyUsersUncached(): Promise<ProfileRow[]> {
+const ROSTER_COLUMNS =
+  "id, firebase_uid, company_id, email, username, display_name, role, extra_roles, phone_number, department, manager_name, assigned_branch, branch_access, technician_id, po_initials, off_days, required_check_in, required_check_out, is_active, must_change_password, failed_login_count, locked_until, created_at";
+/** Columns added by later migrations (0109 … 0532) — read with the rest in one go, see fetchRosterInOneQuery. */
+const ROSTER_LATER_COLUMNS =
+  "working_hours, meal_minutes, schedule_timezone, master_list_extra_departments, personal_email, work_phone, tier_level, staff_note, presence_seen_at, presence_active_at, employment_type, frozen, seal_status, trainee_access_granted";
+
+/** The later columns' defaults — the same values the one-by-one reads below give. */
+function withRosterDefaults(row: any): ProfileRow {
+  return {
+    ...row,
+    working_hours: row.working_hours ?? null,
+    meal_minutes: row.meal_minutes ?? null,
+    schedule_timezone: row.schedule_timezone ?? null,
+    master_list_extra_departments: row.master_list_extra_departments ?? [],
+    personal_email: row.personal_email ?? null,
+    work_phone: row.work_phone ?? null,
+    tier_level: row.tier_level ?? null,
+    staff_note: row.staff_note ?? null,
+    presence_seen_at: row.presence_seen_at ?? null,
+    presence_active_at: row.presence_active_at ?? null,
+    employment_type: row.employment_type ?? "regular",
+    frozen: row.frozen === true,
+    seal_status: row.seal_status === "certified" || row.seal_status === "trainee" ? row.seal_status : null,
+    trainee_access_granted: row.trainee_access_granted === true,
+  };
+}
+
+/**
+ * The whole staff list with every column in one request. It used to be ~24
+ * requests, ~15 of them one after another (the main list, then the later
+ * columns 100 people at a time), which every page that shows people waited
+ * on. null = it failed (e.g. a migration not run yet) — the caller then
+ * reads it the old way, where one missing column can't take the list down.
+ */
+async function fetchRosterInOneQuery(): Promise<ProfileRow[] | null> {
   const rows: ProfileRow[] = [];
   for (let from = 0; ; from += PAGE_SIZE) {
     const { data, error } = await supabase
       .from("profiles")
-      .select("id, firebase_uid, company_id, email, username, display_name, role, extra_roles, phone_number, department, manager_name, assigned_branch, branch_access, technician_id, po_initials, off_days, work_plan, required_check_in, required_check_out, is_active, must_change_password, failed_login_count, locked_until, created_at")
+      .select(`${ROSTER_COLUMNS}, ${ROSTER_LATER_COLUMNS}`)
+      .neq("role", "SUPERSUPERADMIN")
+      .order("display_name", { ascending: true })
+      .order("id", { ascending: true })
+      .range(from, from + PAGE_SIZE - 1);
+    if (error) {
+      console.warn("getCompanyUsers: one-request read failed, reading it in parts:", error.message);
+      return null;
+    }
+    rows.push(...((data ?? []) as any[]).map(withRosterDefaults));
+    if (!data || data.length < PAGE_SIZE) return rows;
+  }
+}
+
+async function fetchCompanyUsersUncached(): Promise<ProfileRow[]> {
+  return (await fetchRosterInOneQuery()) ?? fetchRosterInParts();
+}
+
+/** The old way: the main list, then each group of later columns on its own, best-effort. */
+async function fetchRosterInParts(): Promise<ProfileRow[]> {
+  const rows: ProfileRow[] = [];
+  for (let from = 0; ; from += PAGE_SIZE) {
+    const { data, error } = await supabase
+      .from("profiles")
+      .select(ROSTER_COLUMNS)
       // Only the platform-level SUPERSUPERADMIN is excluded here — the new
       // per-company SUPERADMIN role is a real company employee and should
       // show up in the roster like any ADMIN.

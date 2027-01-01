@@ -21,20 +21,29 @@ const PAGE_SIZE = 1000;
 /** `${module_slug}:${submodule_slug}` -> allowed role codes, for every (module, submodule) that has at least one override row. */
 export async function getModuleRoleGateOverrides(): Promise<Record<string, string[]>> {
   const out: Record<string, string[]> = {};
-  for (let from = 0; ; from += PAGE_SIZE) {
-    const { data, error } = await supabase
+  const add = (rows: { module_slug: string; submodule_slug: string; role: string }[] | null) => {
+    for (const row of rows ?? []) (out[`${row.module_slug}:${row.submodule_slug}`] ??= []).push(row.role);
+  };
+  // Ordered by id: without a fixed order, rows can repeat or go missing between pages.
+  const page = (from: number, opts?: { count: "exact" }) =>
+    supabase
       .from("module_role_gate_overrides")
-      .select("module_slug, submodule_slug, role")
+      .select("module_slug, submodule_slug, role", opts)
+      .order("id", { ascending: true })
       .range(from, from + PAGE_SIZE - 1);
-    if (error) {
-      console.error("getModuleRoleGateOverrides error:", error.message);
-      return out;
-    }
-    for (const row of data ?? []) {
-      const key = `${row.module_slug}:${row.submodule_slug}`;
-      (out[key] ??= []).push(row.role);
-    }
-    if (!data || data.length < PAGE_SIZE) break;
+  // The first page says how many rows there are, so the rest load together
+  // instead of one after another — sign-in waits for this.
+  const first = await page(0, { count: "exact" });
+  if (first.error) {
+    console.error("getModuleRoleGateOverrides error:", first.error.message);
+    return out;
+  }
+  add(first.data);
+  const starts: number[] = [];
+  for (let from = PAGE_SIZE; from < (first.count ?? 0); from += PAGE_SIZE) starts.push(from);
+  for (const res of await Promise.all(starts.map((from) => page(from)))) {
+    if (res.error) console.error("getModuleRoleGateOverrides error:", res.error.message);
+    add(res.data);
   }
   return out;
 }

@@ -486,6 +486,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             try {
               // Get user profile from Supabase (source of truth). Fall back to
               // Firestore for legacy users not yet migrated.
+              // The page permissions load alongside it (used further down), so
+              // sign-in waits for one trip instead of two in a row.
+              const roleGatesLoad = import("./supabase/moduleRoleGates").then((m) => m.getModuleRoleGateOverrides());
+              roleGatesLoad.catch(() => {}); // handled where it's awaited below
               const sbProfile = await getProfileForLogin(firebaseUser.uid);
               if (isStale()) return;
               setUserScheduleTimezone(sbProfile?.scheduleTimezone);
@@ -505,7 +509,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                   console.error("❌ Company is frozen");
                   await firebaseSignOut();
                 } else {
-                  await touchLastLogin(firebaseUser.uid);
+                  void touchLastLogin(firebaseUser.uid).catch(() => {}); // just a timestamp — nothing waits for it
                   setUid(firebaseUser.uid);
                   setEmail(sbProfile.email);
                   setCompanyId(sbProfile.companyId);
@@ -526,9 +530,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                   // role after a refresh. A failed fetch still doesn't block
                   // login; it just leaves the permissive default in place.
                   try {
-                    const { getModuleRoleGateOverrides } = await import("./supabase/moduleRoleGates");
                     const { hydrateModuleRoleGates } = await import("./moduleAccess");
-                    hydrateModuleRoleGates(await getModuleRoleGateOverrides());
+                    hydrateModuleRoleGates(await roleGatesLoad);
                   } catch (e) {
                     console.warn("Module role gate override hydration skipped:", e);
                   }
